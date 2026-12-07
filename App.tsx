@@ -4933,6 +4933,7 @@ const App: React.FC = () => {
 
     const [showConfirmModal, setShowConfirmModal] = useState(false);
     const [isMissingFieldsExpanded, setIsMissingFieldsExpanded] = useState(false);
+    const [allowUpdateWithoutRequiredFields, setAllowUpdateWithoutRequiredFields] = useState(false);
 
     const wakeLockRef = useRef<any>(null);
 
@@ -5133,6 +5134,7 @@ const App: React.FC = () => {
             setTotalItems(0);
             setCompletedCount(0);
             setShowConfirmModal(false);
+            setAllowUpdateWithoutRequiredFields(false);
             setCurrentStep('auth');
         }
     };
@@ -5169,6 +5171,7 @@ const App: React.FC = () => {
         setTotalItems(0);
         setCompletedCount(0);
         setShowConfirmModal(false);
+        setAllowUpdateWithoutRequiredFields(false);
         setCurrentStep('configure');
     };
 
@@ -8081,7 +8084,7 @@ const App: React.FC = () => {
         }
     };
 
-    const processEmployeeUpdate = async (item: EmployeeUpdateReview): Promise<EmployeeUpdateReview> => {
+    const processEmployeeUpdate = async (item: EmployeeUpdateReview, useValidation: boolean = true): Promise<EmployeeUpdateReview> => {
         const { payloads } = item;
         const updateResults = item.results || {
             main: { success: true, message: 'Skipped' },
@@ -8191,7 +8194,7 @@ const App: React.FC = () => {
                 }
 
                 try {
-                    await updateEmployee(item.employeeId, finalMainPayload);
+                    await updateEmployee(item.employeeId, finalMainPayload, useValidation);
                     updateResults.main = { success: true, message: 'Success' };
                 } catch (e: any) {
                     const errMsg = enrichError(e.message);
@@ -8211,7 +8214,7 @@ const App: React.FC = () => {
                 updateResults.supervisor = { success: true, message: 'Pending Creation...' }; 
             } else if (payloads.supervisor !== undefined && payloads.supervisor !== null) {
                 try {
-                    await updateEmployee(item.employeeId, { supervisorId: payloads.supervisor });
+                    await updateEmployee(item.employeeId, { supervisorId: payloads.supervisor }, useValidation);
                     updateResults.supervisor = { success: true, message: 'Success' };
                 } catch (e: any) {
                     const errMsg = enrichError(e.message);
@@ -8231,7 +8234,7 @@ const App: React.FC = () => {
                         payload.firstName = item.employeeName.split(' ')[0];
                     }
 
-                    await updateEmployee(item.employeeId, payload);
+                    await updateEmployee(item.employeeId, payload, useValidation);
                     updateResults.supervisor = { success: true, message: 'Success' };
                 } catch (e: any) {
                     const errMsg = enrichError(e.message);
@@ -8361,6 +8364,7 @@ const App: React.FC = () => {
             console.warn('Could not acquire wake lock:', err);
         }
         
+        const useValidation = !allowUpdateWithoutRequiredFields;
         const validReviews = reviews.filter(r => r.status !== 'no_updates');
         const queue = [...validReviews]; 
         
@@ -8390,7 +8394,7 @@ const App: React.FC = () => {
                     continue; // Skip processing
                 }
 
-                const updatedItem = await processEmployeeUpdate(item);
+                const updatedItem = await processEmployeeUpdate(item, useValidation);
                 queue[index] = updatedItem; 
                 
                 tickProgress(); // 1 unit done (Phase 1)
@@ -8447,7 +8451,7 @@ const App: React.FC = () => {
                 
                 if (supId) {
                     try {
-                        await updateEmployee(item.employeeId, { supervisorId: supId });
+                        await updateEmployee(item.employeeId, { supervisorId: supId }, useValidation);
                         item.results!.supervisor = { success: true, message: 'Success' };
                         // Re-evaluate overall status
                         const failures = Object.values(item.results!).filter((r: any) => r && !r.success);
@@ -10588,7 +10592,7 @@ const App: React.FC = () => {
                                         </div>
                                     </div>
 
-                                    {missingRequiredFields.length > 0 && (
+                                    {missingRequiredFields.length > 0 ? (
                                         <div className="mt-2 bg-orange-50 border border-orange-200 rounded-lg overflow-hidden">
                                             <div 
                                                 className="p-4 flex items-center justify-between cursor-pointer hover:bg-orange-100/50 transition-colors"
@@ -10614,7 +10618,7 @@ const App: React.FC = () => {
                                                     <p className="text-sm text-orange-800 mb-3 leading-relaxed mt-3">
                                                         <strong>Note:</strong> This portal has required HR fields in the employee form.
                                                         <br/>
-                                                        If an employee's profile is currently missing required information, the update of HR data will fail. To fix this, you must either provide the missing value in the update table, or change the field's required status inside your Planday employee form settings.
+                                                        If an employee's profile is currently missing required information, the update of HR data will fail unless <strong>"Allow update without required fields"</strong> is enabled below. Alternatively, you can provide the missing value in the update table, or change the field's required status inside your Planday employee form settings.
                                                         <br/>
                                                         If all employees already have these fields filled out, no action is required and you do not need to include these fields in the update table.
                                                     </p>
@@ -10636,6 +10640,46 @@ const App: React.FC = () => {
                                                     </ul>
                                                 </div>
                                             )}
+
+                                            <div className="px-4 py-3 border-t border-orange-200/70 bg-orange-100/40 flex flex-wrap items-center justify-between gap-3">
+                                                <label className="inline-flex items-center gap-3 cursor-pointer select-none">
+                                                    <span className="relative inline-flex items-center">
+                                                        <input
+                                                            type="checkbox"
+                                                            className="sr-only peer"
+                                                            checked={allowUpdateWithoutRequiredFields}
+                                                            onChange={(e) => setAllowUpdateWithoutRequiredFields(e.target.checked)}
+                                                        />
+                                                        <div className="w-10 h-5 bg-gray-300 peer-focus:outline-none peer-focus:ring-2 peer-focus:ring-orange-300 rounded-full peer peer-checked:after:translate-x-5 peer-checked:after:border-white after:content-[''] after:absolute after:top-[2px] after:left-[2px] after:bg-white after:border-gray-300 after:border after:rounded-full after:h-4 after:w-4 after:transition-all peer-checked:bg-orange-500"></div>
+                                                    </span>
+                                                    <span className="text-sm font-semibold text-orange-950">Allow update without required fields</span>
+                                                </label>
+                                                <span className="text-xs text-orange-800">
+                                                    {allowUpdateWithoutRequiredFields
+                                                        ? 'Enabled: employee updates will skip Planday required-field validation.'
+                                                        : 'When enabled, employee updates bypass missing required HR field validation.'}
+                                                </span>
+                                            </div>
+                                        </div>
+                                    ) : (
+                                        <div className="mt-2 px-4 py-3 rounded-lg border bg-orange-50 border-orange-200 flex flex-wrap items-center justify-between gap-3">
+                                            <label className="inline-flex items-center gap-3 cursor-pointer select-none">
+                                                <span className="relative inline-flex items-center">
+                                                    <input
+                                                        type="checkbox"
+                                                        className="sr-only peer"
+                                                        checked={allowUpdateWithoutRequiredFields}
+                                                        onChange={(e) => setAllowUpdateWithoutRequiredFields(e.target.checked)}
+                                                    />
+                                                    <div className="w-10 h-5 bg-gray-300 peer-focus:outline-none peer-focus:ring-2 peer-focus:ring-orange-300 rounded-full peer peer-checked:after:translate-x-5 peer-checked:after:border-white after:content-[''] after:absolute after:top-[2px] after:left-[2px] after:bg-white after:border-gray-300 after:border after:rounded-full after:h-4 after:w-4 after:transition-all peer-checked:bg-orange-500"></div>
+                                                </span>
+                                                <span className="text-sm font-semibold text-orange-950">Allow update without required fields</span>
+                                            </label>
+                                            <span className="text-xs text-orange-800">
+                                                {allowUpdateWithoutRequiredFields
+                                                    ? 'Enabled: employee updates will skip Planday required-field validation.'
+                                                    : 'When enabled, employee updates bypass missing required HR field validation.'}
+                                            </span>
                                         </div>
                                     )}
 
@@ -11319,6 +11363,11 @@ const App: React.FC = () => {
                             {skippedUnmappedEmployees.length > 0 && (
                                 <p className="mt-2 text-sm text-gray-600 bg-gray-50 p-2.5 rounded border border-gray-200">
                                     ℹ️ <strong>{skippedUnmappedEmployees.length}</strong> employee(s) from your file were not mapped and will be excluded. You will be able to review and download them in the results file.
+                                </p>
+                            )}
+                            {allowUpdateWithoutRequiredFields && (
+                                <p className="mt-2 text-sm text-orange-800 bg-orange-50 p-2.5 rounded border border-orange-200">
+                                    <strong>Allow update without required fields</strong> is enabled — employee updates will be sent without Planday required-field validation.
                                 </p>
                             )}
                         </>

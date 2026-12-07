@@ -515,8 +515,9 @@ function parseError(text: string): string {
     return text.substring(0, 300);
 }
 
-export async function updateEmployee(id: number, payload: UpdateEmployeePayload): Promise<void> {
-    const response = await fetchWithAuth(`${API_BASE_URL}/hr/v1.0/employees/${id}`, {
+export async function updateEmployee(id: number, payload: UpdateEmployeePayload, useValidation: boolean = true): Promise<void> {
+    const query = useValidation === false ? '?useValidation=false' : '';
+    const response = await fetchWithAuth(`${API_BASE_URL}/hr/v1.0/employees/${id}${query}`, {
         method: 'PUT',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify(payload)
