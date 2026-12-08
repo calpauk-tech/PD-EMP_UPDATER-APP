@@ -3,6 +3,7 @@ import { createPortal } from 'react-dom';
 import * as XLSX from 'xlsx-js-style';
 import type { PlandayApiCredentials, DefinitionCollection, EmployeeUpdateReview, UpdateWageRatePayload, UpdateActionResult, FieldDefinition, Employee, DiscrepancyItem, SkippedUnmappedEmployee, SharedSalaryIdGroup, SharedSalaryIdState } from './types';
 import { initializeService, fetchEmployees, fetchAllDefinitions, fetchFieldDefinitions, fetchEmployeeDetails, fetchEmployeeContractRule, fetchEmployeeSalary, fetchEmployeePayRates, updateEmployee, assignContractRule, changeUsername, updateFixedSalary, updateWageRate, resetService, revokeToken, fetchPaginatedData, fetchPortalInfo } from './services/plandayService';
+import { MissingPrimaryDepartmentModal, PrimaryDepartmentReviewStep, analyzePrimaryDepartmentsSummary, type PrimaryDepartmentSummary } from './PrimaryDepartmentReview';
 
 // --- Utility Functions ---
 const formatDateToYYYYMMDD = (date: string | Date | undefined | null): string => {
@@ -3947,7 +3948,7 @@ const PayloadDebugView: React.FC<{ reviews: EmployeeUpdateReview[] }> = ({ revie
     );
 };
 
-type AppStep = 'auth' | 'configure' | 'select_fields' | 'configure_wages' | 'generate_template' | 'upload' | 'identity_method' | 'map_employees' | 'map_fields' | 'wage_type_selection' | 'validation_errors' | 'resolve_dates' | 'review' | 'processing' | 'summary';
+type AppStep = 'auth' | 'configure' | 'select_fields' | 'configure_wages' | 'generate_template' | 'upload' | 'identity_method' | 'map_employees' | 'map_fields' | 'wage_type_selection' | 'validation_errors' | 'review_primary_departments' | 'resolve_dates' | 'review' | 'processing' | 'summary';
 
 const STEP_CONFIG = {
     labels: [
@@ -3971,7 +3972,9 @@ const getStepIndex = (step: AppStep) => {
         case 'identity_method':
         case 'map_employees': 
         case 'map_fields':
+        case 'wage_type_selection':
         case 'validation_errors':
+        case 'review_primary_departments':
         case 'resolve_dates':
             return 2;
         case 'review': return 3;
@@ -4914,6 +4917,14 @@ const App: React.FC = () => {
     const [selectedIdentityColumns, setSelectedIdentityColumns] = useState<string[]>([]);
     const [fieldMapping, setFieldMapping] = useState<Map<string, string>>(new Map());
     const [missingWageTypeGroups, setMissingWageTypeGroups] = useState<string[]>([]);
+
+    // Primary Department review state (for individual Department column uploads)
+    const [individualDeptColumns, setIndividualDeptColumns] = useState<string[]>([]);
+    const individualDeptColumnsRef = useRef<string[]>([]);
+    const primaryDeptCheckCompletedRef = useRef<boolean>(false);
+    const [showMissingPrimaryDeptModal, setShowMissingPrimaryDeptModal] = useState<boolean>(false);
+    const [pendingPrimaryDeptJson, setPendingPrimaryDeptJson] = useState<any[] | null>(null);
+    const [missingPrimaryDeptSummary, setMissingPrimaryDeptSummary] = useState<PrimaryDepartmentSummary | null>(null);
     
     // Discrepancy validation state
     const [discrepancies, setDiscrepancies] = useState<DiscrepancyItem[]>([]);
@@ -5164,6 +5175,12 @@ const App: React.FC = () => {
         setSelectedReviewIds(new Set());
         setEditorErrors([]);
         setMissingWageTypeGroups([]);
+        setIndividualDeptColumns([]);
+        individualDeptColumnsRef.current = [];
+        primaryDeptCheckCompletedRef.current = false;
+        setShowMissingPrimaryDeptModal(false);
+        setPendingPrimaryDeptJson(null);
+        setMissingPrimaryDeptSummary(null);
         setUpdateMethod('excel');
         setIsLoading(false);
         setLoadingText('');
@@ -6043,6 +6060,12 @@ const App: React.FC = () => {
                 setEmployeeMapping(new Map());
                 setInitialAutoMapping(new Map());
                 setFieldMapping(new Map());
+                setIndividualDeptColumns([]);
+                individualDeptColumnsRef.current = [];
+                primaryDeptCheckCompletedRef.current = false;
+                setShowMissingPrimaryDeptModal(false);
+                setPendingPrimaryDeptJson(null);
+                setMissingPrimaryDeptSummary(null);
                 setReviews([]);
                 
                 const headers = Array.from(new Set(json.flatMap(row => Object.keys(row).filter(k => k !== '__originalRowNumber__'))));
@@ -7010,6 +7033,50 @@ const App: React.FC = () => {
                      throw new Error("No valid rows mapped. Please ensure employees are selected.");
                 }
 
+                // Detect individual Department column structure in exact file column order
+                const fileHeaderOrder = getNonEmptyHeaders(unmappedJson);
+                const orderedIndividualDeptCols: string[] = [];
+                const seenDeptColsLower = new Set<string>();
+                const pushDeptCol = (colKey: string) => {
+                    const lower = colKey.toLowerCase();
+                    if (lower.startsWith('update - department - ') && !seenDeptColsLower.has(lower)) {
+                        seenDeptColsLower.add(lower);
+                        orderedIndividualDeptCols.push(colKey);
+                    }
+                };
+
+                fileHeaderOrder.forEach(header => {
+                    const targetKey = mapping.get(header);
+                    if (targetKey && targetKey.toLowerCase().startsWith('update - department - ')) {
+                        pushDeptCol(targetKey);
+                    } else if (header.toLowerCase().startsWith('update - department - ')) {
+                        // Carried-over UPDATE - Department - column from dedicated template
+                        const hasAnyData = mappedRows.some(r => r[header] !== undefined && r[header] !== null && String(r[header]).trim() !== '');
+                        if (hasAnyData) {
+                            pushDeptCol(header);
+                        }
+                    }
+                });
+
+                // If individual Department columns exist, also preserve any other UPDATE - Department - keys present on rows
+                if (orderedIndividualDeptCols.length > 0) {
+                    mappedRows.forEach(r => {
+                        Object.keys(r).forEach(k => {
+                            if (k.toLowerCase().startsWith('update - department - ')) {
+                                pushDeptCol(k);
+                            }
+                        });
+                    });
+                }
+
+                setIndividualDeptColumns(orderedIndividualDeptCols);
+                individualDeptColumnsRef.current = orderedIndividualDeptCols;
+                primaryDeptCheckCompletedRef.current = false;
+                setShowMissingPrimaryDeptModal(false);
+                setPendingPrimaryDeptJson(null);
+                setMissingPrimaryDeptSummary(null);
+                setValidationSource('upload');
+
                 setSkippedUnmappedEmployees(skippedEmployees);
                 processStandardJson(mappedRows);
             } catch (e: any) {
@@ -7076,11 +7143,33 @@ const App: React.FC = () => {
             return;
         }
 
-        continueAfterValidation(json);
+        continueAfterValidation(json, false, 'upload');
     };
 
-    const continueAfterValidation = (json: any[]) => {
+    const continueAfterValidation = (json: any[], skipPrimaryDeptCheck: boolean = false, sourceOverride?: 'upload' | 'review') => {
         if (!definitions) return;
+
+        const effectiveSource = sourceOverride ?? validationSource;
+
+        // Check individual Department columns to ensure at least 1 cell per row has "xx" (Primary Department)
+        if (
+            !skipPrimaryDeptCheck &&
+            effectiveSource !== 'review' &&
+            !primaryDeptCheckCompletedRef.current &&
+            individualDeptColumnsRef.current.length > 0
+        ) {
+            const summary = analyzePrimaryDepartmentsSummary(json, individualDeptColumnsRef.current);
+            if (summary.withoutPrimaryCount > 0) {
+                setPendingPrimaryDeptJson(json);
+                setMissingPrimaryDeptSummary(summary);
+                setShowMissingPrimaryDeptModal(true);
+                setIsLoading(false);
+                setShowLoadingBar(false);
+                return;
+            }
+            primaryDeptCheckCompletedRef.current = true;
+        }
+
         const customFieldMap = new Map<string, FieldDefinition>(definitions.customFields.map(f => [f.description.toLowerCase(), f] as [string, FieldDefinition]));
 
         const dateKeys: string[] = [];
@@ -7147,6 +7236,41 @@ const App: React.FC = () => {
             setShowLoadingBar(false);
             processRows(json, [], isUSFormat, true, true); 
         }
+    };
+
+    const handleContinueWithoutPrimaryDeptChanges = () => {
+        const jsonToProcess = pendingPrimaryDeptJson;
+        setShowMissingPrimaryDeptModal(false);
+        setPendingPrimaryDeptJson(null);
+        setMissingPrimaryDeptSummary(null);
+        primaryDeptCheckCompletedRef.current = true;
+        if (jsonToProcess) {
+            continueAfterValidation(jsonToProcess, true);
+        }
+    };
+
+    const handleOpenPrimaryDeptReview = () => {
+        const jsonToReview = pendingPrimaryDeptJson;
+        setShowMissingPrimaryDeptModal(false);
+        setPendingPrimaryDeptJson(null);
+        setMissingPrimaryDeptSummary(null);
+        if (jsonToReview) {
+            setRawFileJson(jsonToReview);
+            setCurrentStep('review_primary_departments');
+        }
+    };
+
+    const handlePrimaryDeptReviewComplete = (updatedRows: any[], addedDeptCols: string[]) => {
+        if (addedDeptCols.length > 0) {
+            setExplicitAddedCols(prev => {
+                const next = new Set(prev);
+                addedDeptCols.forEach(c => next.add(c));
+                return next;
+            });
+        }
+        primaryDeptCheckCompletedRef.current = true;
+        setRawFileJson(updatedRows);
+        continueAfterValidation(updatedRows, true);
     };
 
     const validateData = (rows: any[]): ValidationError[] => {
@@ -10017,7 +10141,7 @@ const App: React.FC = () => {
                 </div>
 
                 <main className="max-w-7xl mx-auto w-full relative">
-                    {isLoading && showLoadingBar && ['identity_method', 'map_employees', 'map_fields', 'resolve_dates', 'review', 'wage_type_selection', 'configure', 'upload'].includes(currentStep) && (
+                    {isLoading && showLoadingBar && ['identity_method', 'map_employees', 'map_fields', 'review_primary_departments', 'resolve_dates', 'review', 'wage_type_selection', 'configure', 'upload'].includes(currentStep) && (
                         <div className="fixed bottom-0 left-0 right-0 z-[100] bg-blue-600 text-white px-6 py-4 shadow-lg flex flex-col md:flex-row items-center justify-center gap-2 md:gap-4">
                             <div className="flex items-center space-x-4">
                                 <svg className="h-6 w-6 text-white" fill="none" viewBox="0 0 24 24" stroke="currentColor"><path strokeLinecap="round" strokeLinejoin="round" strokeWidth="2" d="M12 8v4l3 3m6-3a9 9 0 11-18 0 9 9 0 0118 0z" /></svg>
@@ -10516,6 +10640,18 @@ const App: React.FC = () => {
                             onRevalidate={handleRevalidate}
                             onSkipFields={handleSkipInvalidFields}
                             onContinueWithErrors={handleContinueWithInvalidFields}
+                        />
+                    )}
+
+                    {currentStep === 'review_primary_departments' && rawFileJson && definitions && (
+                        <PrimaryDepartmentReviewStep
+                            rows={rawFileJson}
+                            orderedDeptCols={individualDeptColumns}
+                            allDepartments={definitions.departments}
+                            allEmployees={allEmployees}
+                            onComplete={handlePrimaryDeptReviewComplete}
+                            onBack={() => setCurrentStep('map_fields')}
+                            isLoading={isLoading}
                         />
                     )}
 
@@ -11506,6 +11642,20 @@ const App: React.FC = () => {
                     </div>
                 </div>
             )}
+
+            <MissingPrimaryDepartmentModal
+                isOpen={showMissingPrimaryDeptModal && missingPrimaryDeptSummary !== null}
+                summary={missingPrimaryDeptSummary || {
+                    totalRows: 0,
+                    withPrimaryCount: 0,
+                    withoutPrimaryCount: 0,
+                    singleDeptNoPrimaryCount: 0,
+                    multiDeptNoPrimaryCount: 0,
+                    noDeptNoPrimaryCount: 0
+                }}
+                onContinueWithoutChanges={handleContinueWithoutPrimaryDeptChanges}
+                onReview={handleOpenPrimaryDeptReview}
+            />
 
             <HelpModal 
                 isOpen={showHelpModal} 
