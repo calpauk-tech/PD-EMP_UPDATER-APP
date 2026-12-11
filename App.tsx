@@ -1,9 +1,96 @@
 import React, { useState, useEffect, useRef, useMemo, useCallback } from 'react';
 import { createPortal } from 'react-dom';
 import * as XLSX from 'xlsx-js-style';
-import type { PlandayApiCredentials, DefinitionCollection, EmployeeUpdateReview, UpdateWageRatePayload, UpdateActionResult, FieldDefinition, Employee, DiscrepancyItem, SkippedUnmappedEmployee, SharedSalaryIdGroup, SharedSalaryIdState } from './types';
-import { initializeService, fetchEmployees, fetchAllDefinitions, fetchFieldDefinitions, fetchEmployeeDetails, fetchEmployeeContractRule, fetchEmployeeSalary, fetchEmployeePayRates, updateEmployee, assignContractRule, changeUsername, updateFixedSalary, updateWageRate, resetService, revokeToken, fetchPaginatedData, fetchPortalInfo } from './services/plandayService';
+import type { PlandayApiCredentials, DefinitionCollection, EmployeeUpdateReview, UpdateWageRatePayload, UpdateActionResult, FieldDefinition, Employee, DiscrepancyItem, SkippedUnmappedEmployee, SharedSalaryIdGroup, SharedSalaryIdState, SalaryAllocationCostType } from './types';
+import { initializeService, fetchEmployees, fetchAllDefinitions, fetchFieldDefinitions, fetchEmployeeDetails, fetchEmployeeContractRule, fetchEmployeeSalary, fetchEmployeeSalaryForDate, fetchEmployeeSalaryAllocation, fetchEmployeePayRates, updateEmployee, assignContractRule, changeUsername, updateFixedSalary, updateSalaryAllocation, updateWageRate, resetService, revokeToken, fetchPaginatedData, fetchPortalInfo } from './services/plandayService';
 import { MissingPrimaryDepartmentModal, PrimaryDepartmentReviewStep, analyzePrimaryDepartmentsSummary, type PrimaryDepartmentSummary } from './PrimaryDepartmentReview';
+
+// --- Salary allocation Constants & Helpers ---
+const SALARY_ALLOC_TYPE_LABEL = "Salary allocation type";
+const SALARY_ALLOC_RESET_DAY_LABEL = "Reset day for Salary amount (Monthly) and Business days";
+const SALARY_ALLOC_BUSINESS_DAYS_LABEL = "Business days";
+const SALARY_ALLOC_BUSINESS_DAYS_DEPT_LABEL = "Business days: Department";
+
+const SALARY_ALLOC_TYPE_KEY = `UPDATE - ${SALARY_ALLOC_TYPE_LABEL}`;
+const SALARY_ALLOC_RESET_DAY_KEY = `UPDATE - ${SALARY_ALLOC_RESET_DAY_LABEL}`;
+const SALARY_ALLOC_BUSINESS_DAYS_KEY = `UPDATE - ${SALARY_ALLOC_BUSINESS_DAYS_LABEL}`;
+const SALARY_ALLOC_BUSINESS_DAYS_DEPT_KEY = `UPDATE - ${SALARY_ALLOC_BUSINESS_DAYS_DEPT_LABEL}`;
+
+const SALARY_ALLOC_ALL_LABELS_LOWER = [
+    SALARY_ALLOC_TYPE_LABEL.toLowerCase(),
+    SALARY_ALLOC_RESET_DAY_LABEL.toLowerCase(),
+    SALARY_ALLOC_BUSINESS_DAYS_LABEL.toLowerCase(),
+    SALARY_ALLOC_BUSINESS_DAYS_DEPT_LABEL.toLowerCase(),
+];
+
+const SALARY_ALLOC_ALL_KEYS = [
+    SALARY_ALLOC_TYPE_KEY,
+    SALARY_ALLOC_RESET_DAY_KEY,
+    SALARY_ALLOC_BUSINESS_DAYS_KEY,
+    SALARY_ALLOC_BUSINESS_DAYS_DEPT_KEY,
+];
+
+const SALARY_ALLOC_DROPDOWN_OPTIONS = [
+    "No allocation",
+    "Scheduled hours",
+    "Salary amount",
+    "Business days",
+];
+
+const VALID_WEEKDAYS = ['monday', 'tuesday', 'wednesday', 'thursday', 'friday', 'saturday', 'sunday'] as const;
+
+const mapCostAllocationToLabel = (costAllocation?: string | null): string => {
+    if (!costAllocation) return '-';
+    switch (costAllocation) {
+        case 'NoAllocation': return 'No allocation';
+        case 'ScheduledHours': return 'Scheduled hours';
+        case 'MonthlySalary': return 'Salary amount';
+        case 'BusinessDays': return 'Business days';
+        default: return '-';
+    }
+};
+
+const parseSalaryAllocationType = (val: string): SalaryAllocationCostType | null => {
+    const lower = val.trim().toLowerCase();
+    if (lower === 'no allocation' || lower === 'noallocation') return 'NoAllocation';
+    if (lower === 'scheduled hours' || lower === 'scheduledhours') return 'ScheduledHours';
+    if (lower === 'salary amount' || lower === 'monthlysalary' || lower === 'monthly salary') return 'MonthlySalary';
+    if (lower === 'business days' || lower === 'businessdays') return 'BusinessDays';
+    return null;
+};
+
+const extractBusinessDaysFromAllocation = (allocation: any): string => {
+    if (!allocation || allocation.costAllocation !== 'BusinessDays') return '';
+    const dists = allocation.departmentDistributions;
+    if (!Array.isArray(dists) || dists.length === 0) return '';
+    const selectedDays = new Set<string>();
+    dists.forEach((dist: any) => {
+        const weights = dist?.weekDaysWeight;
+        if (weights && typeof weights === 'object') {
+            VALID_WEEKDAYS.forEach(day => {
+                const matchKey = Object.keys(weights).find(k => k.toLowerCase() === day);
+                if (matchKey && Number(weights[matchKey]) === 1) {
+                    selectedDays.add(day);
+                }
+            });
+        }
+    });
+    return VALID_WEEKDAYS.filter(d => selectedDays.has(d)).join(', ');
+};
+
+const extractBusinessDaysDeptFromAllocation = (allocation: any, departments: { id: number; name: string }[]): string => {
+    if (!allocation || allocation.costAllocation !== 'BusinessDays') return '';
+    const dists = allocation.departmentDistributions;
+    if (!Array.isArray(dists) || dists.length === 0) return '';
+    const deptNames: string[] = [];
+    dists.forEach((dist: any) => {
+        const name = dist?.department?.name || departments.find(d => d.id === dist?.department?.id)?.name;
+        if (name && !deptNames.includes(name)) {
+            deptNames.push(name);
+        }
+    });
+    return deptNames.join(', ');
+};
 
 // --- Utility Functions ---
 const formatDateToYYYYMMDD = (date: string | Date | undefined | null): string => {
@@ -247,19 +334,28 @@ const HelpModal: React.FC<{
                         </div>
 
                         <div>
-                            <h4 className="font-bold text-gray-900 mb-2">Mapping Departments, Employee Groups & Rates</h4>
+                            <h4 className="font-bold text-gray-900 mb-2">Mapping Departments, Skills, Employee Groups & Rates</h4>
                             <p>
-                                When updating complex organizational data from an external file, you can map complete columns to our special <em>"All"</em> options:
+                                When updating complex organizational data from an external file or a single-column template, you can map complete columns to our special <em>✨</em> options:
                             </p>
                             <ul className="list-disc pl-5 space-y-2 mt-2">
                                 <li>
-                                    <strong>ALL_DEPARTMENTS:</strong> Maps a single column containing department names.
+                                    <strong>✨ All Departments (split by comma/semicolon):</strong> Maps a single column containing department names separated by commas or semicolons.
                                 </li>
                                 <li>
-                                    <strong>ALL_EMPLOYEE_GROUPS:</strong> Maps a column containing Employee Group names.
+                                    <strong>✨ Primary Department:</strong> Maps a column containing a single department name and automatically sets it as the employee&apos;s Primary Department (<code>xx</code>) in the review table.
                                 </li>
                                 <li>
-                                    <strong>ALL_EMPLOYEE_GROUPS_RATES:</strong> Maps a column containing the specific hourly rates for those groups.
+                                    <strong>✨ Skills (split by comma or semicolon):</strong> Maps a single column containing skill names separated by commas or semicolons.
+                                </li>
+                                <li>
+                                    <strong>✨ All Employee groups (split by comma/semicolon):</strong> Maps a column containing Employee Group names separated by commas or semicolons.
+                                </li>
+                                <li>
+                                    <strong>✨ All Employee groups rates (split by comma/semicolon):</strong> Maps a column containing the specific rates for those groups in matching order.
+                                </li>
+                                <li>
+                                    <strong>✨ All Employee groups rates valid from:</strong> Maps a column containing the effective date for those group rates.
                                 </li>
                             </ul>
                             <p className="mt-2 text-xs bg-blue-50 text-blue-800 p-3 rounded border border-blue-100">
@@ -607,10 +703,17 @@ const SharedSalaryIdInfoModal: React.FC<{
 };
 
 
-const normalizeMultilingualText = (s: string): string => {
+const cleanCellString = (s: string): string => {
     if (!s) return "";
     return s
         .normalize('NFKC')
+        .replace(/^[\s\u00A0\u1680\u180E\u2000-\u200F\u2028-\u202F\u205F\u2060\u3000\uFEFF]+|[\s\u00A0\u1680\u180E\u2000-\u200F\u2028-\u202F\u205F\u2060\u3000\uFEFF]+$/g, '')
+        .trim();
+};
+
+const normalizeMultilingualText = (s: string): string => {
+    if (!s) return "";
+    return cleanCellString(s)
         .toLowerCase()
         // Unicode combining marks decomposition (strips accents from Greek tonos, Latin diacritics, etc.)
         .normalize('NFD')
@@ -1230,6 +1333,15 @@ const ResultBreakdown: React.FC<{ results: EmployeeUpdateReview['results'] }> = 
         });
     }
 
+    // 5. Salary allocation
+    if (results.salaryAllocation && results.salaryAllocation.message !== 'Skipped') {
+        sections.push({
+            label: 'Salary allocation',
+            success: results.salaryAllocation.success,
+            message: results.salaryAllocation.message === 'Success' ? 'Success' : results.salaryAllocation.message
+        });
+    }
+
     if (sections.length === 0) return <span className="text-gray-400">Skipped</span>;
 
     return (
@@ -1269,7 +1381,7 @@ const ValidationErrorsView: React.FC<{
 
     const canEdit = (item: ValidationError) => {
         if (!item.fullKey) return false;
-        if (item.fullKey === 'FIXED_SALARY_MISSING' || item.fullKey.startsWith('GROUP_MISSING_')) return false;
+        if (item.fullKey === 'FIXED_SALARY_MISSING' || item.fullKey === 'SALARY_ALLOCATION_TYPE_MISSING' || item.fullKey === 'SALARY_ALLOCATION_BUSINESS_DAYS_MISSING' || item.fullKey.startsWith('GROUP_MISSING_')) return false;
         return true;
     };
 
@@ -1281,6 +1393,7 @@ const ValidationErrorsView: React.FC<{
         if (item.allowed[0].includes("Numeric")) return false;
         if (item.allowed[0].includes("Unique")) return false;
         if (item.allowed[0].includes("Digits only")) return false;
+        if (item.allowed[0].includes("Comma-separated")) return false;
         return true;
     };
 
@@ -1294,7 +1407,7 @@ const ValidationErrorsView: React.FC<{
         if (!isDropdown(item) || !item.value) return null;
         
         // Hide recommendation if value is already a perfectly matched valid option
-        if (item.allowed.some(a => a.toLowerCase() === item.value?.toLowerCase())) return null;
+        if (item.allowed.some(a => cleanCellString(a).toLowerCase() === cleanCellString(item.value || '').toLowerCase())) return null;
 
         const isCheckboxLabel = item.allowed.includes("x") || item.allowed.includes("xx");
         if (isCheckboxLabel) {
@@ -3076,6 +3189,8 @@ interface FieldMapperProps {
     duplicateHeadersWarning?: string[];
     usedIdentityColumns?: string[];
     skippedHiddenRowsCount?: number;
+    hasUpdateColumnsMode?: boolean;
+    excludedNonUpdateCount?: number;
 }
 
 const EmployeeMapperRow: React.FC<{
@@ -3192,8 +3307,8 @@ const FieldMapperRow: React.FC<{
                 calculateSimilarity(header, opt.label)
             ) : 0;
             
-            // Artificial floor for '✨ All' items so they aren't buried
-            if (opt.label.includes('✨ All') && score < 0.5) {
+            // Artificial floor for '✨' special multi-value items so they aren't buried
+            if (opt.label.startsWith('✨') && score < 0.5) {
                 score = 0.5;
             }
             
@@ -3211,8 +3326,8 @@ const FieldMapperRow: React.FC<{
                 return b.score - a.score;
             }
             
-            const aIsAll = a.label.includes('✨ All');
-            const bIsAll = b.label.includes('✨ All');
+            const aIsAll = a.label.startsWith('✨');
+            const bIsAll = b.label.startsWith('✨');
             if (aIsAll && !bIsAll) return -1;
             if (!aIsAll && bIsAll) return 1;
 
@@ -3250,7 +3365,7 @@ const FieldMapperRow: React.FC<{
     );
 };
 
-const FieldMapper: React.FC<FieldMapperProps> = ({ fileHeaders, availableTargets, onComplete, onCancel, initialMapping, onShowHelp, duplicateHeadersWarning, usedIdentityColumns, isLoading, skippedHiddenRowsCount = 0 }) => {
+const FieldMapper: React.FC<FieldMapperProps> = ({ fileHeaders, availableTargets, onComplete, onCancel, initialMapping, onShowHelp, duplicateHeadersWarning, usedIdentityColumns, isLoading, skippedHiddenRowsCount = 0, hasUpdateColumnsMode = false, excludedNonUpdateCount = 0 }) => {
     const [mapping, setMapping] = useState<Map<string, string>>(new Map());
     const [identityHeaders, setIdentityHeaders] = useState<Set<string>>(new Set());
     const [showConfirmModal, setShowConfirmModal] = useState(false);
@@ -3274,18 +3389,20 @@ const FieldMapper: React.FC<FieldMapperProps> = ({ fileHeaders, availableTargets
         fileHeaders.forEach(header => {
             const lower = header.toLowerCase().trim();
             
-            // Check for identity fields
-            if (usedIdentityColumns && usedIdentityColumns.length > 0) {
-                if (usedIdentityColumns.some(c => c.toLowerCase() === lower) || lower === 'planday employee id') {
-                     identity.add(header);
-                     newMap.set(header, 'IDENTITY_IGNORE');
-                     return;
-                }
-            } else {
-                if (nameRegex.test(lower) || employeeRegex.test(lower) || payrollRegex.test(lower)) {
-                    identity.add(header);
-                    newMap.set(header, 'IDENTITY_IGNORE');
-                    return;
+            // Check for identity fields (only when not in UPDATE-only mode)
+            if (!hasUpdateColumnsMode) {
+                if (usedIdentityColumns && usedIdentityColumns.length > 0) {
+                    if (usedIdentityColumns.some(c => c.toLowerCase() === lower) || lower === 'planday employee id') {
+                         identity.add(header);
+                         newMap.set(header, 'IDENTITY_IGNORE');
+                         return;
+                    }
+                } else {
+                    if (nameRegex.test(lower) || employeeRegex.test(lower) || payrollRegex.test(lower)) {
+                        identity.add(header);
+                        newMap.set(header, 'IDENTITY_IGNORE');
+                        return;
+                    }
                 }
             }
 
@@ -3294,16 +3411,25 @@ const FieldMapper: React.FC<FieldMapperProps> = ({ fileHeaders, availableTargets
                 newMatchTypes.set(header, 'exact');
                 return;
             } else if (!initialMapping || initialMapping.size === 0) {
+                // If the uploaded file contains "UPDATE - ..." columns, never auto-map non-"UPDATE - ..." columns
+                if (hasUpdateColumnsMode && !isUpdateColumnHeader(header)) {
+                    return;
+                }
+
+                const strippedLower = lower.replace(/^update\s*-\s*/i, '').trim();
+
                 // Smart Auto-match
                 // 1. Exact match with target key or label
                 let match = availableTargets.find(t => 
                     t.label.toLowerCase() === lower || 
                     t.key.toLowerCase() === lower || 
-                    t.key.replace('UPDATE - ', '').toLowerCase() === lower
+                    t.key.replace(/^update - /i, '').toLowerCase() === lower ||
+                    t.label.toLowerCase() === strippedLower ||
+                    t.key.replace(/^update - /i, '').toLowerCase() === strippedLower
                 );
 
                 if (!match) {
-                    const cleanLower = lower.normalize('NFKC').replace(/[^\p{L}\p{N}]/gu, '');
+                    const cleanLower = strippedLower.normalize('NFKC').replace(/[^\p{L}\p{N}]/gu, '');
                     const aliasMap: Record<string, string[]> = {
                         'mobile': ['cellphone', 'mobile', 'phone', 'cell'],
                         'country code': ['cellphonecountrycode', 'phonecode', 'countrycode', 'mobilecountrycode'],
@@ -3322,6 +3448,7 @@ const FieldMapper: React.FC<FieldMapperProps> = ({ fileHeaders, availableTargets
                         'jobtitle': ['jobtitle', 'title', 'role'],
                         'system bank reg': ['bankreg', 'bankregistration', 'bankrouting'],
                         'system bank account nr': ['bankacc', 'bankaccount', 'accountnumber', 'accountnr'],
+                        'salary identifier (payroll id)': ['salaryidentifier', 'payrollid', 'salaryidentifierpayrollid', 'newsalaryidentifier'],
                         'fixed salary - expected working hours': ['fixedsalaryexpectedhours', 'expectedworkinghours', 'expectedhours']
                     };
 
@@ -3334,42 +3461,111 @@ const FieldMapper: React.FC<FieldMapperProps> = ({ fileHeaders, availableTargets
                 }
 
                 // 2. Smart Match for "Employee Group: X" -> "Group Rate - X"
-                if (!match && lower.startsWith('employee group:')) {
-                    const groupName = lower.replace('employee group:', '').trim();
+                if (!match && strippedLower.startsWith('employee group:')) {
+                    const groupName = strippedLower.replace('employee group:', '').trim();
                     const targetKey = `UPDATE - Group Rate - ${groupName}`.toLowerCase();
                     match = availableTargets.find(t => t.key.toLowerCase() === targetKey);
                 }
 
                 // 2b. Smart Match for multi-select Pseudo fields
                 if (!match) {
-                    if (lower === 'department' || lower === 'departments') {
+                    const cleanHeaderNoUpdate = strippedLower;
+                    if (
+                        cleanHeaderNoUpdate === 'department' ||
+                        cleanHeaderNoUpdate === 'departments' ||
+                        cleanHeaderNoUpdate === 'all departments (split by comma/semicolon)' ||
+                        cleanHeaderNoUpdate === 'all departments (split by comma/semicolon' ||
+                        cleanHeaderNoUpdate === 'all departments (split by comma or semicolon)'
+                    ) {
                         match = availableTargets.find(t => t.key === 'ALL_DEPARTMENTS');
-                    } else if (lower === 'employee group' || lower === 'employee groups' || lower === 'groups' || lower === 'group') {
+                    } else if (
+                        cleanHeaderNoUpdate === 'primary department' ||
+                        cleanHeaderNoUpdate === 'primary dept' ||
+                        cleanHeaderNoUpdate === 'primarydepartment'
+                    ) {
+                        match = availableTargets.find(t => t.key === 'PRIMARY_DEPARTMENT');
+                    } else if (
+                        cleanHeaderNoUpdate === 'skill' ||
+                        cleanHeaderNoUpdate === 'skills' ||
+                        cleanHeaderNoUpdate === 'all skills' ||
+                        cleanHeaderNoUpdate === 'skills (split by comma or semicolon)' ||
+                        cleanHeaderNoUpdate === 'skills (split by comma/semicolon)' ||
+                        cleanHeaderNoUpdate === 'all skills (split by comma or semicolon)' ||
+                        cleanHeaderNoUpdate === 'all skills (split by comma/semicolon)'
+                    ) {
+                        match = availableTargets.find(t => t.key === 'ALL_SKILLS');
+                    } else if (
+                        cleanHeaderNoUpdate === 'employee group' ||
+                        cleanHeaderNoUpdate === 'employee groups' ||
+                        cleanHeaderNoUpdate === 'groups' ||
+                        cleanHeaderNoUpdate === 'group' ||
+                        cleanHeaderNoUpdate === 'all employee groups (split by comma or semicolon)' ||
+                        cleanHeaderNoUpdate === 'all employee groups (split by comma/semicolon)'
+                    ) {
                         match = availableTargets.find(t => t.key === 'ALL_EMPLOYEE_GROUPS');
-                    } else if (lower === 'rate' || lower === 'rates' || lower === 'group rates' || lower === 'employee group rates') {
+                    } else if (
+                        cleanHeaderNoUpdate === 'rate' ||
+                        cleanHeaderNoUpdate === 'rates' ||
+                        cleanHeaderNoUpdate === 'group rates' ||
+                        cleanHeaderNoUpdate === 'employee group rates' ||
+                        cleanHeaderNoUpdate === 'all employee groups rates' ||
+                        cleanHeaderNoUpdate === 'all employee groups rates (split by comma/semicolon)' ||
+                        cleanHeaderNoUpdate === 'all employee groups rates (split by comma or semicolon)'
+                    ) {
                         match = availableTargets.find(t => t.key === 'ALL_EMPLOYEE_GROUPS_RATES');
-                    } else if (lower === 'wage valid from' || lower === 'salaries valid from' || lower === 'salary valid from' || lower === 'wages valid from') {
+                    } else if (
+                        cleanHeaderNoUpdate === 'all employee groups rates valid from'
+                    ) {
+                        match = availableTargets.find(t => t.key === 'ALL_EMPLOYEE_GROUPS_RATES_VALID_FROM');
+                    } else if (
+                        cleanHeaderNoUpdate === 'wage valid from' ||
+                        cleanHeaderNoUpdate === 'salaries valid from' ||
+                        cleanHeaderNoUpdate === 'salary valid from' ||
+                        cleanHeaderNoUpdate === 'wages valid from'
+                    ) {
                         match = availableTargets.find(t => t.key === 'ALL_WAGE_SALARY_VALID_FROM');
+                    } else if (
+                        cleanHeaderNoUpdate === 'salary allocation type' ||
+                        cleanHeaderNoUpdate === 'salary allocation' ||
+                        cleanHeaderNoUpdate === 'cost allocation'
+                    ) {
+                        match = availableTargets.find(t => t.key === SALARY_ALLOC_TYPE_KEY);
+                    } else if (
+                        cleanHeaderNoUpdate === 'reset day for salary amount (monthly) and business days' ||
+                        cleanHeaderNoUpdate === 'reset date for salary amount (monthly) and business days' ||
+                        cleanHeaderNoUpdate === 'repeatingdayofmonth'
+                    ) {
+                        match = availableTargets.find(t => t.key === SALARY_ALLOC_RESET_DAY_KEY);
+                    } else if (
+                        cleanHeaderNoUpdate === 'business days'
+                    ) {
+                        match = availableTargets.find(t => t.key === SALARY_ALLOC_BUSINESS_DAYS_KEY);
+                    } else if (
+                        cleanHeaderNoUpdate === 'business days: department' ||
+                        cleanHeaderNoUpdate === 'business days department' ||
+                        cleanHeaderNoUpdate === 'business days - department'
+                    ) {
+                        match = availableTargets.find(t => t.key === SALARY_ALLOC_BUSINESS_DAYS_DEPT_KEY);
                     }
                 }
 
                 // 3. Smart Match for Skills & Departments & Groups
                 if (!match) {
-                    const prefixMatch = lower.match(/^(skill|department|employee group|group)s?[\s\:\-]+\s*(.*)$/i);
+                    const prefixMatch = strippedLower.match(/^(skill|department|employee group|group)s?[\s\:\-]+\s*(.*)$/i);
                     let category = "";
                     let itemName = "";
                     if (prefixMatch) {
                         category = prefixMatch[1].toLowerCase();
                         itemName = prefixMatch[2].trim();
-                    } else if (lower.match(/[\(\[]\s*x\s*[\)\]]$/i)) {
+                    } else if (strippedLower.match(/[\(\[]\s*x\s*[\)\]]$/i)) {
                         // e.g. "DL (x)"
                         category = "skill";
-                        itemName = lower.replace(/[\(\[]\s*x\s*[\)\]]$/i, '').replace(/^skills?[\s\:\-]+/i, '').trim();
+                        itemName = strippedLower.replace(/[\(\[]\s*x\s*[\)\]]$/i, '').replace(/^skills?[\s\:\-]+/i, '').trim();
                     }
 
                     if (!itemName) {
                         // try fuzzy match across dynamic targets if it's just the name
-                        itemName = lower;
+                        itemName = strippedLower;
                     }
 
                     itemName = itemName.replace(/[\(\[]\s*x\s*[\)\]]$/i, '').trim();
@@ -3409,7 +3605,7 @@ const FieldMapper: React.FC<FieldMapperProps> = ({ fileHeaders, availableTargets
         setMapping(newMap);
         setIdentityHeaders(identity);
         setMatchTypes(newMatchTypes);
-    }, [fileHeaders, availableTargets, initialMapping]);
+    }, [fileHeaders, availableTargets, initialMapping, hasUpdateColumnsMode]);
 
     const handleSelect = (header: string, targetKey: string) => {
         const newMap = new Map(mapping);
@@ -3433,6 +3629,7 @@ const FieldMapper: React.FC<FieldMapperProps> = ({ fileHeaders, availableTargets
         let changed = false;
 
         fileHeaders.forEach(header => {
+            if (hasUpdateColumnsMode && !isUpdateColumnHeader(header)) return;
             if (!identityHeaders.has(header) && !newMap.has(header)) {
                 let bestMatch = null;
                 let bestScore = 0;
@@ -3498,8 +3695,8 @@ const FieldMapper: React.FC<FieldMapperProps> = ({ fileHeaders, availableTargets
         }
         
         filteredTargets = [...filteredTargets].sort((a, b) => {
-            const aIsAll = a.label.includes('✨ All');
-            const bIsAll = b.label.includes('✨ All');
+            const aIsAll = a.label.startsWith('✨');
+            const bIsAll = b.label.startsWith('✨');
             if (aIsAll && !bIsAll) return -1;
             if (!aIsAll && bIsAll) return 1;
             return 0; // keep original order otherwise
@@ -3597,6 +3794,43 @@ const FieldMapper: React.FC<FieldMapperProps> = ({ fileHeaders, availableTargets
                 </div>
             )}
 
+            {hasUpdateColumnsMode && fileHeaders.length > 0 && (
+                <div className="bg-indigo-50 border-l-4 border-indigo-500 p-4 mb-6 rounded-r-lg">
+                    <div className="flex items-start">
+                        <div className="flex-shrink-0 text-indigo-600 font-bold text-lg leading-none mt-0.5">
+                            ✓
+                        </div>
+                        <div className="ml-3">
+                            <h3 className="text-sm font-semibold text-indigo-900">
+                                Showing &ldquo;UPDATE - ...&rdquo; Columns Only
+                            </h3>
+                            <p className="mt-0.5 text-xs text-indigo-800">
+                                Your file contains columns starting with <strong>&ldquo;UPDATE - &rdquo;</strong>.
+                                {excludedNonUpdateCount > 0 ? ` ${excludedNonUpdateCount} other column${excludedNonUpdateCount === 1 ? '' : 's'} (such as populated reference data and identification columns) were automatically excluded so unchanged fields are not accidentally updated.` : ' Other columns were automatically excluded so unchanged fields are not accidentally updated.'}
+                            </p>
+                        </div>
+                    </div>
+                </div>
+            )}
+
+            {hasUpdateColumnsMode && fileHeaders.length === 0 && (
+                <div className="bg-amber-50 border-l-4 border-amber-500 p-4 mb-6 rounded-r-lg">
+                    <div className="flex items-start">
+                        <div className="flex-shrink-0">
+                            <AlertIcon className="h-5 w-5 text-amber-600" />
+                        </div>
+                        <div className="ml-3">
+                            <h3 className="text-sm font-semibold text-amber-900">
+                                No Values Found in &ldquo;UPDATE - ...&rdquo; Columns
+                            </h3>
+                            <p className="mt-1 text-xs text-amber-800">
+                                Your file contains column headers starting with <strong>&ldquo;UPDATE - &rdquo;</strong>, so all other columns (such as populated reference data) were automatically excluded. However, none of the <strong>&ldquo;UPDATE - ...&rdquo;</strong> columns contain any values to update. Please enter your changes in the <strong>&ldquo;UPDATE - ...&rdquo;</strong> columns in your spreadsheet and upload it again.
+                            </p>
+                        </div>
+                    </div>
+                </div>
+            )}
+
             {skippedHiddenRowsCount > 0 && (
                 <div className="bg-sky-50 border-l-4 border-sky-500 p-4 mb-6 rounded-r-lg">
                     <div className="flex items-center">
@@ -3646,7 +3880,8 @@ const FieldMapper: React.FC<FieldMapperProps> = ({ fileHeaders, availableTargets
                         </button>
                         <button 
                             onClick={() => setShowAutoMapConfirm(true)}
-                            className="px-3 py-2 border border-gray-300 bg-white shadow-sm rounded flex items-center gap-2 hover:bg-gray-50 text-sm font-medium text-gray-700 hover:text-indigo-600 transition-colors"
+                            disabled={fileHeaders.length === 0}
+                            className="px-3 py-2 border border-gray-300 bg-white shadow-sm rounded flex items-center gap-2 hover:bg-gray-50 text-sm font-medium text-gray-700 hover:text-indigo-600 transition-colors disabled:opacity-50 disabled:cursor-not-allowed"
                             title="Try to automatically map remaining unmapped fields"
                         >
                             <span className="text-indigo-600">✨</span> Auto-map
@@ -3683,7 +3918,15 @@ const FieldMapper: React.FC<FieldMapperProps> = ({ fileHeaders, availableTargets
                         </tr>
                     </thead>
                     <tbody className="divide-y divide-gray-100">
-                        {finalHeadersForDisplay.map((header, idx) => {
+                        {finalHeadersForDisplay.length === 0 ? (
+                            <tr>
+                                <td colSpan={2} className="p-8 text-center text-gray-500 italic">
+                                    {hasUpdateColumnsMode && fileHeaders.length === 0
+                                        ? 'No "UPDATE - ..." columns with data were found in the uploaded file.'
+                                        : 'No columns match the current filter.'}
+                                </td>
+                            </tr>
+                        ) : finalHeadersForDisplay.map((header, idx) => {
                             const isIdentity = identityHeaders.has(header);
                             const currentTarget = mapping.get(header) || "";
                             const isUnmapped = !isIdentity && !currentTarget;
@@ -3709,7 +3952,7 @@ const FieldMapper: React.FC<FieldMapperProps> = ({ fileHeaders, availableTargets
 
             <div className="flex justify-end gap-4">
                 <button onClick={onCancel} className="text-gray-600 hover:text-gray-900 px-4">Back</button>
-                <button onClick={handleProcess} disabled={isLoading} className="bg-blue-600 text-white px-6 py-3 rounded-lg font-bold hover:bg-blue-700 disabled:opacity-50 flex items-center gap-2">
+                <button onClick={handleProcess} disabled={isLoading || fileHeaders.length === 0} className="bg-blue-600 text-white px-6 py-3 rounded-lg font-bold hover:bg-blue-700 disabled:opacity-50 disabled:cursor-not-allowed flex items-center gap-2">
 {isLoading && <svg className="animate-spin h-4 w-4 text-white" fill="none" viewBox="0 0 24 24"><circle className="opacity-25" cx="12" cy="12" r="10" stroke="currentColor" strokeWidth="4"></circle><path className="opacity-75" fill="currentColor" d="M4 12a8 8 0 018-8V0C5.373 0 0 5.373 0 12h4zm2 5.291A7.962 7.962 0 014 12H0c0 3.042 1.135 5.824 3 7.938l3-2.647z"></path></svg>}
                     Next
                 </button>
@@ -3991,23 +4234,36 @@ interface DateLogItem {
     payload: string;
 }
 
-const getNonEmptyHeaders = (json: any[]) => {
+const isUpdateColumnHeader = (header: string): boolean => /^update\s*-\s*/i.test(header.trim());
+
+const getAllNonEmptyHeaders = (json: any[]): string[] => {
     if (!json || json.length === 0) return [];
     const headerSet = new Set<string>();
     json.forEach(row => Object.keys(row).forEach(k => {
         if (k !== '__originalRowNumber__') headerSet.add(k);
     }));
     const headers = Array.from(headerSet);
-    const lowerHeaders = new Set(headers.map(h => h.toLowerCase()));
-    return headers.filter(h => {
-        // If there's an 'UPDATE - ' version of this header, we exclude the "original" informational column
-        if (lowerHeaders.has(`update - ${h.toLowerCase()}`)) return false;
-
-        return json.some(row => {
+    return headers.filter(h =>
+        json.some(row => {
             const val = row[h];
             return val !== undefined && val !== null && String(val).trim() !== '';
-        });
-    });
+        })
+    );
+};
+
+const hasAnyUpdateColumns = (json: any[], allFileHeaders: string[] = []): boolean => {
+    if (allFileHeaders.some(isUpdateColumnHeader)) return true;
+    return getAllNonEmptyHeaders(json).some(isUpdateColumnHeader);
+};
+
+const getFieldMappingHeaders = (json: any[], allFileHeaders: string[] = []): string[] => {
+    const nonEmpty = getAllNonEmptyHeaders(json);
+    if (hasAnyUpdateColumns(json, allFileHeaders)) {
+        // File contains at least 1 "UPDATE - ..." column:
+        // Automatically exclude all columns that do NOT start with "UPDATE - ..."
+        return nonEmpty.filter(isUpdateColumnHeader);
+    }
+    return nonEmpty;
 };
 
 const MultiSelectMenu = ({ label, options, selectedIds, onChange, toggleOptionLabel, toggleOptionEnabled, onToggleOption, toggleTooltipText }: { 
@@ -4391,6 +4647,12 @@ const getFieldConfig = (colName: string, defs: DefinitionCollection | null): { t
     if (lowerName === "fixed salary - salary code") return { type: "Text", description: "Salary Code", guidance: "Only input a personal salary code, if the code should differ from the general salary code. If in doubt, leave it blank." };
     if (lowerName.includes("fixed salary") && lowerName.includes("valid from")) return { type: "Date", description: "Salary Valid From", guidance: "Date must be in YYYY-MM-DD format, when editing in the table. If left blank, and rate is inputted, then the rate will be assigned from today’s date." };
 
+    // Salary allocation
+    if (lowerName === SALARY_ALLOC_TYPE_LABEL.toLowerCase()) return { type: "Dropdown", description: "Salary allocation type", guidance: "Options: No allocation, Scheduled hours, Salary amount, Business days.", options: SALARY_ALLOC_DROPDOWN_OPTIONS };
+    if (lowerName === SALARY_ALLOC_RESET_DAY_LABEL.toLowerCase()) return { type: "Numeric", description: "Reset Day of Month", guidance: "Day of month (1-31) when allocation repeats. Only used for Salary amount (Monthly salaries) and Business days. If left blank, defaults to 1." };
+    if (lowerName === SALARY_ALLOC_BUSINESS_DAYS_LABEL.toLowerCase()) return { type: "Text", description: "Business Days", guidance: "Only used for salary allocation type set to Business days. Weekdays for Business days allocation, e.g. monday, tuesday, wednesday. Days separated with comma (,) or semicolon (;)." };
+    if (lowerName === SALARY_ALLOC_BUSINESS_DAYS_DEPT_LABEL.toLowerCase()) return { type: "Dropdown", description: "Business Days Department", guidance: `Only used for salary allocation type set to Business days. Select one department of the following options: ${defs.departments.map(d => d.name).join(', ')}`, options: defs.departments.map(d => d.name) };
+
     // Groups / Wages
     if (lowerName.startsWith("group rate - ") && !lowerName.includes("wage type") && !lowerName.includes("valid from") && !lowerName.includes("salary code")) return { type: "Numeric", description: "Group Rate Amount", guidance: "X or 0 = assign without rate, or enter hourly rate (e.g., 15.50 or 15,50). Both . and , accepted. Leave empty to skip." };
     if (lowerName.startsWith("group wage type - ")) return { type: "Dropdown", description: "Group Wage Type", guidance: "HourlyRate or ShiftRate. Input HourlyRate to assign the employee group with an hourly rate; input ShiftRate if the employee is paid a fixed amount per shift.", options: ["HourlyRate", "ShiftRate"] };
@@ -4464,7 +4726,7 @@ const EditableCell = React.memo(({
 
     useEffect(() => {
         if (isSelect && options && initialValue) {
-            const match = options.find(o => o.toLowerCase() === String(initialValue).toLowerCase());
+            const match = options.find(o => cleanCellString(o).toLowerCase() === cleanCellString(String(initialValue)).toLowerCase());
             setDraftValue(match !== undefined ? match : initialValue);
         } else {
             setDraftValue(initialValue);
@@ -4475,7 +4737,7 @@ const EditableCell = React.memo(({
         setFocusedCol(null);
         onCellBlur(employeeId, col);
         
-        let finalVal = draftValue;
+        let finalVal = isSelect ? draftValue : cleanCellString(draftValue);
         if (isDate) {
             const val = finalVal.trim();
             if (val) {
@@ -4487,6 +4749,9 @@ const EditableCell = React.memo(({
                     finalVal = parsed;
                 }
             }
+        }
+        if (finalVal !== draftValue) {
+            setDraftValue(finalVal);
         }
         
         if (finalVal !== initialValue) {
@@ -4522,7 +4787,7 @@ const EditableCell = React.memo(({
     };
 
     if (isSelect) {
-        const matchingOpt = options?.find(o => o.toLowerCase() === String(draftValue).toLowerCase());
+        const matchingOpt = options?.find(o => cleanCellString(o).toLowerCase() === cleanCellString(String(draftValue)).toLowerCase());
         const selectValue = matchingOpt !== undefined ? matchingOpt : draftValue;
         const isInvalidValue = draftValue && options && !matchingOpt;
 
@@ -4749,11 +5014,18 @@ const App: React.FC = () => {
     const [selectedDepartments, setSelectedDepartments] = useState<Set<number>>(new Set());
     const [selectedWages, setSelectedWages] = useState<Set<number>>(new Set());
     const [selectedSkills, setSelectedSkills] = useState<Set<number>>(new Set());
+
+    // Single column design options (Template generation)
+    const [singleColumnDepartments, setSingleColumnDepartments] = useState<boolean>(false);
+    const [singleColumnWages, setSingleColumnWages] = useState<boolean>(false);
+    const [singleColumnSkills, setSingleColumnSkills] = useState<boolean>(false);
     
     // Wage format options (Template generation)
     const [includeWageType, setIncludeWageType] = useState<boolean>(true);
     const [includeValidFrom, setIncludeValidFrom] = useState<boolean>(true);
     const [includeSalaryCode, setIncludeSalaryCode] = useState<boolean>(true);
+    const [includeFixedSalary, setIncludeFixedSalary] = useState<boolean>(true);
+    const [includeSalaryAllocation, setIncludeSalaryAllocation] = useState<boolean>(false);
     
     const [populateData, setPopulateData] = useState(false);
 
@@ -5189,6 +5461,8 @@ const App: React.FC = () => {
         setCompletedCount(0);
         setShowConfirmModal(false);
         setAllowUpdateWithoutRequiredFields(false);
+        setIncludeFixedSalary(true);
+        setIncludeSalaryAllocation(false);
         setCurrentStep('configure');
     };
 
@@ -5208,7 +5482,7 @@ const App: React.FC = () => {
             setProgress(50);
             
             if (updateMethod === 'excel') {
-                if (selectedSections.system || selectedSections.custom || selectedSections.departments || selectedSections.wages || selectedSections.skills) {
+                if (selectedSections.system || selectedSections.custom || selectedSections.departments || selectedSections.wages || selectedSections.skills || selectedSections.salary) {
                     // Initialize default selection based on available fields
                     const sys = new Set<string>();
                     const possibleSys = ['email', 'birthDate', 'gender', 'ssn', 'street1', 'street2', 'zip', 'city', 'cellPhoneCountryCode', 'cellPhone', 'hiredFrom', 'jobTitle', 'employeeTypeId', 'bankReg', 'bankAcc', 'salaryIdentifier'];
@@ -5387,12 +5661,17 @@ const App: React.FC = () => {
                         if (selectedSections.contract) contract = await fetchEmployeeContractRule(emp.id);
                         
                         let salary = null;
-                        if (selectedSections.salary) salary = await fetchEmployeeSalary(emp.id);
+                        if (selectedSections.salary && includeFixedSalary) salary = await fetchEmployeeSalary(emp.id);
+                        
+                        let salaryAllocation = null;
+                        if (selectedSections.salary && includeSalaryAllocation) {
+                            salaryAllocation = await fetchEmployeeSalaryAllocation(emp.id);
+                        }
                         
                         let rates: any[] = [];
-                        if (selectedSections.salary) rates = await fetchEmployeePayRates(emp.id);
+                        if (selectedSections.salary || selectedSections.wages) rates = await fetchEmployeePayRates(emp.id);
 
-                        employeeDataMap.set(emp.id, { ...baseData, ...details, contractRule: contract, salary, payRates: rates });
+                        employeeDataMap.set(emp.id, { ...baseData, ...details, contractRule: contract, salary, salaryAllocation, payRates: rates });
                     });
                     await Promise.all(promises);
                     await new Promise(r => setTimeout(r, 250)); 
@@ -5407,8 +5686,11 @@ const App: React.FC = () => {
             
             // --- NEW INSTRUCTION SHEET STRUCTURE (5 Columns) ---
             const instructionHeaders = ["Field Name", "Description", "Required", "Field Type", "Guidance"];
+            const importantNoteText = populateData
+                ? `ⓘ ONLY edit colored columns (headers starting with "UPDATE - ..")\n\nⓘ DO NOT edit the identification (white) columns\n\n☛ UPDATE a value: Follow the Field Type/Guidance\n\n☛ KEEP: Leave the cell blank\n\n☛ DELETE: Type REMOVE`
+                : `ⓘ ONLY edit colored columns\n\nⓘ DO NOT edit the identification (white) columns\n\n☛ UPDATE a value: Follow the Field Type/Guidance\n\n☛ KEEP: Leave the cell blank\n\n☛ DELETE: Type REMOVE`;
             const instructionRows: string[][] = [
-                ["IMPORTANT NOTES", "ⓘ ONLY edit colored columns (headers starting with \"UPDATE - ..\")\n\nⓘ DO NOT edit the identification (white) columns\n\n☛ UPDATE a value: Follow the Field Type/Guidance\n\n☛ KEEP: Leave the cell blank\n\n☛ DELETE: Type REMOVE", "", "", ""],
+                ["IMPORTANT NOTES", importantNoteText, "", "", ""],
                 ["", "", "", "", ""], 
                 instructionHeaders,
                 ["Planday Employee ID", "System ID", "REQUIRED", "Integer", "Do not edit. Used for identification."],
@@ -5423,8 +5705,18 @@ const App: React.FC = () => {
             headers.push("Username (Email)");
 
             if (selectedSections.system && selectedSystemFields.has('salaryIdentifier')) {
-                headers.push("UPDATE - Salary Identifier (Payroll ID)");
-                instructionRows.push(["UPDATE - Salary Identifier (Payroll ID)", "Payroll ID", "", "Text", "Payroll ID"]);
+                if (populateData) {
+                    headers.push("UPDATE - Salary Identifier (Payroll ID)");
+                } else {
+                    headers.push("Salary Identifier");
+                }
+                instructionRows.push([
+                    populateData ? "Salary Identifier (Payroll ID)" : "Salary Identifier",
+                    "Payroll ID",
+                    "",
+                    "Text",
+                    "Payroll ID"
+                ]);
             }
 
             const isReq = (key: string) => defs.requiredFields?.includes(key) ? true : false;
@@ -5443,10 +5735,11 @@ const App: React.FC = () => {
 
                 if (populateData) {
                     headers.push(cleanName);
+                    headers.push("UPDATE - " + cleanName);
+                } else {
+                    headers.push(cleanName);
                 }
-                const updateHeader = "UPDATE - " + cleanName;
-                headers.push(updateHeader);
-                instructionRows.push([updateHeader, description, displayRequired, displayType, guidance]);
+                instructionRows.push([cleanName, description, displayRequired, displayType, guidance]);
             };
 
             // Order: System HR fields -> Contract Rule -> Custom fields -> Supervisors -> Skills -> Departments -> Salaries/Groups
@@ -5523,65 +5816,149 @@ const App: React.FC = () => {
 
             // 5. Salaries
             if (selectedSections.salary) {
-                addCol("Fixed Salary - Period", "Salary Period", "Dropdown", false, `Options: Monthly, Fortnightly, Weekly, Annual, FourWeekly. Remember to fill out the other required fields when updating Fixed Salary: Amount and Expected working hours.`);
-                addCol("Fixed Salary - Expected working hours", "Salary Hours", "Numeric", false, "e.g., 160 for monthly, 37.5 or 37,5 for weekly. Both . and , accepted as decimal separator. Remember to fill out the other required fields when updating Fixed Salary: Period and Amount.");
-                addCol("Fixed Salary - Amount", "Salary Amount", "Numeric", false, "e.g., 30000 or 30000,50 (numeric value, no currency symbol). Both . and , accepted as decimal separator. Remember to fill out the other required fields when updating Fixed Salary: Period and Expected working hours.");
-                addCol("Fixed Salary - Salary Code", "Salary Code", "Text", false, "Only input a personal salary code, if the code should differ from the general salary code. If in doubt, leave it blank.");
-                addCol("Fixed Salary - valid from (YYYY-MM-DD)", "Salary Valid From", "Date", false, "Various date formats supported, e.g. DD/MM/YYYY. If left blank, and rate is inputted, then the rate will be assigned from today’s date.");
+                if (includeFixedSalary) {
+                    addCol("Fixed Salary - Period", "Salary Period", "Dropdown", false, `Options: Monthly, Fortnightly, Weekly, Annual, FourWeekly. Remember to fill out the other required fields when updating Fixed Salary: Amount and Expected working hours.`);
+                    addCol("Fixed Salary - Expected working hours", "Salary Hours", "Numeric", false, "e.g., 160 for monthly, 37.5 or 37,5 for weekly. Both . and , accepted as decimal separator. Remember to fill out the other required fields when updating Fixed Salary: Period and Amount.");
+                    addCol("Fixed Salary - Amount", "Salary Amount", "Numeric", false, "e.g., 30000 or 30000,50 (numeric value, no currency symbol). Both . and , accepted as decimal separator. Remember to fill out the other required fields when updating Fixed Salary: Period and Expected working hours.");
+                    addCol("Fixed Salary - Salary Code", "Salary Code", "Text", false, "Only input a personal salary code, if the code should differ from the general salary code. If in doubt, leave it blank.");
+                    addCol("Fixed Salary - valid from (YYYY-MM-DD)", "Salary Valid From", "Date", false, "Various date formats supported, e.g. DD/MM/YYYY. If left blank, and rate is inputted, then the rate will be assigned from today’s date.");
+                }
+
+                if (includeSalaryAllocation) {
+                    addCol(
+                        SALARY_ALLOC_TYPE_LABEL,
+                        "Salary allocation type",
+                        "Dropdown",
+                        false,
+                        "Options: No allocation, Scheduled hours, Salary amount, Business days."
+                    );
+                    addCol(
+                        SALARY_ALLOC_RESET_DAY_LABEL,
+                        "Salary allocation reset day",
+                        "Numeric",
+                        false,
+                        "Day of month (1-31) when allocation repeats. Only used for Salary amount (Monthly salaries) and Business days. If left blank, defaults to 1."
+                    );
+                    addCol(
+                        SALARY_ALLOC_BUSINESS_DAYS_LABEL,
+                        "Business Days",
+                        "Text",
+                        false,
+                        "Only used for salary allocation type set to Business days. Weekdays for Business days allocation, e.g. monday, tuesday, wednesday. Days separated with comma (,) or semicolon (;)."
+                    );
+                    addCol(
+                        SALARY_ALLOC_BUSINESS_DAYS_DEPT_LABEL,
+                        "Business Days Department",
+                        "Dropdown",
+                        false,
+                        `Only used for salary allocation type set to Business days. Select one department of the following options: ${defs.departments.map(d => d.name).join(', ')}`
+                    );
+                }
             }
 
             // 6. Skills
             if (selectedSections.skills) {
-                defs.skills.forEach(s => {
-                    if (selectedSkills.has(s.id)) {
-                        addCol(`Skill - ${s.name} (x)`, `Skill Assignment: ${s.name}`, "Checkbox", false, `X to assign. REMOVE to unassign. Leave empty to skip.`);
-                    }
-                });
+                if (singleColumnSkills) {
+                    const availableSkillNames = defs.skills.length > 0 ? defs.skills.map(s => s.name).join(', ') : 'No skills available in the portal';
+                    addCol(
+                        "Skills (split by comma or semicolon)",
+                        "All Skills (Single Column)",
+                        "Text (Comma/Semicolon Separated)",
+                        false,
+                        `Enter one or more skill names separated by a comma (,) or semicolon (;), e.g. "First Aid, Barista". Every listed skill will be assigned to the employee. To unassign a specific skill, append (REMOVE) after its name (e.g. "Barista (REMOVE)"). Leave empty to skip. Available skills: ${availableSkillNames}`
+                    );
+                } else {
+                    defs.skills.forEach(s => {
+                        if (selectedSkills.has(s.id)) {
+                            addCol(`Skill - ${s.name} (x)`, `Skill Assignment: ${s.name}`, "Checkbox", false, `X to assign. REMOVE to unassign. Leave empty to skip.`);
+                        }
+                    });
+                }
             }
 
             // 7. Departments
             if (selectedSections.departments) {
-                defs.departments.forEach(d => {
-                    if (selectedDepartments.has(d.id)) {
-                        addCol(`Department - ${d.name} (x/xx)`, `Department Membership: ${d.name}`, "Dropdown", false, `x = member, xx = primary. Enter REMOVE to unassign.`);
-                    }
-                });
+                if (singleColumnDepartments) {
+                    const availableDeptNames = defs.departments.length > 0 ? defs.departments.map(d => d.name).join(', ') : 'No departments available in the portal';
+                    addCol(
+                        "All Departments (split by comma/semicolon)",
+                        "All Departments (Single Column)",
+                        "Text (Comma/Semicolon Separated)",
+                        false,
+                        `Enter one or more department names separated by a comma (,) or semicolon (;), e.g. "Kitchen, Bar". You can use "Primary Department" to designate the employee's Primary Department (xx), or optionally add (x), (xx), or (REMOVE) after individual names (e.g. "Kitchen (xx), Bar (x)"). If no marker is added, you will be prompted during upload to choose Add (x), Set as Primary (xx), or Remove. Leave empty to skip. Available departments: ${availableDeptNames}`
+                    );
+                    addCol(
+                        "Primary Department",
+                        "Primary Department",
+                        "Dropdown",
+                        false,
+                        `Enter the exact name of ONE department to set as the employee's Primary Department. When mapped and filled, the app automatically marks this department as "xx" in the review table (upgrading it from "x" if also listed in All Departments). Leave empty to skip. Available departments: ${availableDeptNames}`
+                    );
+                } else {
+                    defs.departments.forEach(d => {
+                        if (selectedDepartments.has(d.id)) {
+                            addCol(`Department - ${d.name} (x/xx)`, `Department Membership: ${d.name}`, "Dropdown", false, `x = member, xx = primary. Enter REMOVE to unassign.`);
+                        }
+                    });
+                }
             }
 
-            // 8. Wages
+            // 8. Employee Groups (and wages)
             if (selectedSections.wages) {
-                defs.employeeGroups.forEach(g => {
-                    if (!selectedWages.has(g.id)) return;
-                    
-                    if (populateData) {
-                        headers.push(`Group Rate - ${g.name}`);
-                        if (includeWageType) headers.push(`Group Wage Type - ${g.name}`);
-                        if (includeValidFrom) headers.push(`Group Valid From - ${g.name}`);
-                        if (includeSalaryCode) headers.push(`Group Salary Code - ${g.name}`);
-                    }
+                if (singleColumnWages) {
+                    const availableGroupNames = defs.employeeGroups.length > 0 ? defs.employeeGroups.map(g => g.name).join(', ') : 'No employee groups available in the portal';
+                    addCol(
+                        "All Employee groups (split by comma or semicolon)",
+                        "All Employee Groups (Single Column)",
+                        "Text (Comma/Semicolon Separated)",
+                        false,
+                        `Enter one or more employee group names separated by a comma (,) or semicolon (;), e.g. "Waiter, Bartender". The order of groups here must match the order of rates in "All Employee Groups rates". Leave empty to skip. Available employee groups: ${availableGroupNames}`
+                    );
+                    addCol(
+                        "All Employee Groups rates",
+                        "Rates for Listed Employee Groups",
+                        "Numeric / Text (Comma/Semicolon Separated)",
+                        false,
+                        `Enter rates matching the order of groups in "All Employee groups (split by comma or semicolon)", separated by comma (,) or semicolon (;), e.g. "150, 175" or "15.50; 18.00". Use a dot (.) for decimals so commas are not treated as separators. Enter a single rate (e.g. "150") to apply the same rate to all listed groups, or enter "x" / "0" to assign without a rate. Leave empty to skip. Wage Type (HourlyRate / ShiftRate) can be chosen during upload.`
+                    );
+                    addCol(
+                        "All Employee Groups rates valid from",
+                        "Valid From Date for Group Rates",
+                        "Date",
+                        false,
+                        `Enter the effective date for all employee group rates listed on this row (various date formats supported, e.g. YYYY-MM-DD or DD/MM/YYYY). If left blank and a rate is entered, the rate will be assigned from today's date.`
+                    );
+                } else {
+                    defs.employeeGroups.forEach(g => {
+                        if (!selectedWages.has(g.id)) return;
+                        const prefix = populateData ? "UPDATE - " : "";
+                        
+                        if (populateData) {
+                            headers.push(`Group Rate - ${g.name}`);
+                            if (includeWageType) headers.push(`Group Wage Type - ${g.name}`);
+                            if (includeValidFrom) headers.push(`Group Valid From - ${g.name}`);
+                            if (includeSalaryCode) headers.push(`Group Salary Code - ${g.name}`);
+                        }
 
-                    const rateHeader = `UPDATE - Group Rate - ${g.name}`;
-                    headers.push(rateHeader);
-                    instructionRows.push([rateHeader, "Group Rate Amount", "", "Numeric", "X or 0 = assign without rate, or enter hourly rate (e.g., 15.50 or 15,50). Both . and , accepted. Leave empty to skip."]);
-                    
-                    if (includeWageType) {
-                        const wageHeader = `UPDATE - Group Wage Type - ${g.name}`;
-                        headers.push(wageHeader);
-                        instructionRows.push([wageHeader, "Group Wage Type", "", "Dropdown", "HourlyRate or ShiftRate. Input HourlyRate to assign the employee group with an hourly rate; input ShiftRate if the employee is paid a fixed amount per shift."]);
-                    }
-                    
-                    if (includeValidFrom) {
-                        const validFromHeader = `UPDATE - Group Valid From - ${g.name}`;
-                        headers.push(validFromHeader);
-                        instructionRows.push([validFromHeader, "Group Rate Valid From", "", "Date", "Various date formats supported, e.g. DD/MM/YYYY. If left blank, and rate is inputted, then the rate will be assigned from today’s date."]);
-                    }
+                        headers.push(`${prefix}Group Rate - ${g.name}`);
+                        instructionRows.push([`Group Rate - ${g.name}`, "Group Rate Amount", "", "Numeric", "X or 0 = assign without rate, or enter hourly rate (e.g., 15.50 or 15,50). Both . and , accepted. Leave empty to skip."]);
+                        
+                        if (includeWageType) {
+                            headers.push(`${prefix}Group Wage Type - ${g.name}`);
+                            instructionRows.push([`Group Wage Type - ${g.name}`, "Group Wage Type", "", "Dropdown", "HourlyRate or ShiftRate. Input HourlyRate to assign the employee group with an hourly rate; input ShiftRate if the employee is paid a fixed amount per shift."]);
+                        }
+                        
+                        if (includeValidFrom) {
+                            headers.push(`${prefix}Group Valid From - ${g.name}`);
+                            instructionRows.push([`Group Valid From - ${g.name}`, "Group Rate Valid From", "", "Date", "Various date formats supported, e.g. DD/MM/YYYY. If left blank, and rate is inputted, then the rate will be assigned from today’s date."]);
+                        }
 
-                    if (includeSalaryCode) {
-                        const salaryCodeHeader = `UPDATE - Group Salary Code - ${g.name}`;
-                        headers.push(salaryCodeHeader);
-                        instructionRows.push([salaryCodeHeader, "Group Salary Code", "", "Text", "Only input a personal salary code, if the code should differ from the general or employee group salary code. If in doubt, leave it blank."]);
-                    }
-                });
+                        if (includeSalaryCode) {
+                            headers.push(`${prefix}Group Salary Code - ${g.name}`);
+                            instructionRows.push([`Group Salary Code - ${g.name}`, "Group Salary Code", "", "Text", "Only input a personal salary code, if the code should differ from the general or employee group salary code. If in doubt, leave it blank."]);
+                        }
+                    });
+                }
             }
 
             const dataForSheet = employees.map(emp => {
@@ -5617,12 +5994,21 @@ const App: React.FC = () => {
                     }
 
                     if (selectedSections.departments) {
-                        const deptIds = data.departments || [];
-                        defs.departments.forEach(d => {
-                             if (!selectedDepartments.has(d.id)) return;
-                             if (data.primaryDepartmentId === d.id) row[`Department - ${d.name}`] = "xx";
-                             else if (deptIds.includes(d.id)) row[`Department - ${d.name}`] = "x";
-                        });
+                        const deptIds = data.departments || data.departmentIds || [];
+                        if (singleColumnDepartments) {
+                            const empDepts = defs.departments
+                                .filter(d => deptIds.includes(d.id) || data.primaryDepartmentId === d.id)
+                                .map(d => d.name);
+                            row["All Departments (split by comma/semicolon)"] = empDepts.join(', ');
+                            const primaryDept = defs.departments.find(d => d.id === data.primaryDepartmentId);
+                            row["Primary Department"] = primaryDept ? primaryDept.name : "";
+                        } else {
+                            defs.departments.forEach(d => {
+                                 if (!selectedDepartments.has(d.id)) return;
+                                 if (data.primaryDepartmentId === d.id) row[`Department - ${d.name}`] = "xx";
+                                 else if (deptIds.includes(d.id)) row[`Department - ${d.name}`] = "x";
+                            });
+                        }
                     }
 
                     if (selectedSections.custom) {
@@ -5650,9 +6036,16 @@ const App: React.FC = () => {
                             skillIds = data.skillIds.map((id: any) => parseInt(String(id), 10));
                         }
                         
-                        defs.skills.forEach(s => {
-                            if (selectedSkills.has(s.id) && skillIds.includes(s.id)) row[`Skill - ${s.name}`] = "x";
-                        });
+                        if (singleColumnSkills) {
+                            const empSkillNames = defs.skills
+                                .filter(s => skillIds.includes(s.id))
+                                .map(s => s.name);
+                            row["Skills (split by comma or semicolon)"] = empSkillNames.join(', ');
+                        } else {
+                            defs.skills.forEach(s => {
+                                if (selectedSkills.has(s.id) && skillIds.includes(s.id)) row[`Skill - ${s.name}`] = "x";
+                            });
+                        }
                     }
 
                     if (selectedSections.contract) {
@@ -5670,17 +6063,57 @@ const App: React.FC = () => {
                     }
 
                     if (selectedSections.salary) {
-                        if (data.salary) {
+                        if (includeFixedSalary && data.salary) {
                             row["Fixed Salary - Period"] = defs.salaryTypes.find(t => t.id === data.salary.salaryTypeId)?.name || "";
                             row["Fixed Salary - Expected working hours"] = data.salary.hours;
                             row["Fixed Salary - Amount"] = data.salary.salary;
                             row["Fixed Salary - Salary Code"] = data.salary.salaryCode || "";
                             row["Fixed Salary - valid from"] = formatDateToYYYYMMDD(data.salary.validFrom);
                         }
+                        if (includeSalaryAllocation) {
+                            const alloc = data.salaryAllocation;
+                            row[SALARY_ALLOC_TYPE_LABEL] = alloc && alloc.costAllocation ? mapCostAllocationToLabel(alloc.costAllocation) : "-";
+                            row[SALARY_ALLOC_RESET_DAY_LABEL] = (alloc && alloc.repeatingDayOfMonth !== undefined && alloc.repeatingDayOfMonth !== null && alloc.repeatingDayOfMonth !== 0)
+                                ? alloc.repeatingDayOfMonth
+                                : "";
+                            row[SALARY_ALLOC_BUSINESS_DAYS_LABEL] = extractBusinessDaysFromAllocation(alloc);
+                            row[SALARY_ALLOC_BUSINESS_DAYS_DEPT_LABEL] = extractBusinessDaysDeptFromAllocation(alloc, defs.departments);
+                        }
                     }
 
                     if (selectedSections.wages) {
-                        if (data.payRates && Array.isArray(data.payRates)) {
+                        if (singleColumnWages) {
+                            const payRateMap = new Map<number, any>();
+                            if (data.payRates && Array.isArray(data.payRates)) {
+                                data.payRates.forEach((r: any) => {
+                                    if (r && r.employeeGroupId !== undefined) payRateMap.set(r.employeeGroupId, r);
+                                });
+                            }
+                            const empGroupIds: number[] = Array.from(new Set([
+                                ...((data.employeeGroups || data.employeeGroupIds || []) as number[]),
+                                ...Array.from(payRateMap.keys())
+                            ]));
+                            const groupNamesList: string[] = [];
+                            const ratesList: string[] = [];
+                            let validFromVal = '';
+                            empGroupIds.forEach(gid => {
+                                const group = defs.employeeGroups.find(g => g.id === gid);
+                                if (!group) return;
+                                groupNamesList.push(group.name);
+                                const r = payRateMap.get(gid);
+                                if (r && r.rate !== undefined && r.rate !== null) {
+                                    ratesList.push(String(r.rate));
+                                } else {
+                                    ratesList.push('x');
+                                }
+                                if (!validFromVal && r && r.validFrom) {
+                                    validFromVal = formatDateToYYYYMMDD(r.validFrom);
+                                }
+                            });
+                            row["All Employee groups (split by comma or semicolon)"] = groupNamesList.join(', ');
+                            row["All Employee Groups rates"] = ratesList.join(', ');
+                            row["All Employee Groups rates valid from"] = validFromVal;
+                        } else if (data.payRates && Array.isArray(data.payRates)) {
                             data.payRates.forEach((r: any) => {
                                 const group = defs.employeeGroups.find(g => g.id === r.employeeGroupId);
                                 if (group && selectedWages.has(group.id)) {
@@ -5788,25 +6221,43 @@ const App: React.FC = () => {
             let groupCount = 0;
             const groupSeen = new Set<string>();
             
-            const getColStyle = (headerName: string) => {
-                 if (!headerName || !headerName.startsWith("UPDATE - ")) return null;
+            const getColStyle = (headerName: string, colIndex: number) => {
+                 const isEditable = populateData
+                     ? Boolean(headerName && headerName.startsWith("UPDATE - "))
+                     : colIndex >= 5;
+                 if (!isEditable || !headerName) return null;
+
+                 const baseName = headerName.replace(/^UPDATE - /, "");
                  
                  let useTeal = false;
                  let isAlternating = false;
                  
-                 if (headerName.startsWith("UPDATE - Department - ")) {
+                 if (baseName.startsWith("Department - ")) {
                      isAlternating = true;
                      deptCount++;
                      if (deptCount % 2 === 0) useTeal = true;
-                 } else if (headerName.startsWith("UPDATE - Skill - ")) {
+                 } else if (
+                     baseName === "All Departments (split by comma/semicolon)" ||
+                     baseName === "Primary Department"
+                 ) {
+                     return { h: contrastHeaderStyle, b: contrastUpdateStyle };
+                 } else if (baseName.startsWith("Skill - ")) {
                      isAlternating = true;
                      skillCount++;
                      if (skillCount % 2 === 0) useTeal = true;
-                 } else if (headerName.includes("Group Rate - ") || headerName.includes("Group Wage Type - ") || headerName.includes("Group Valid From - ") || headerName.includes("Group Salary Code - ")) {
+                 } else if (baseName === "Skills (split by comma or semicolon)") {
+                     return { h: contrastHeaderStyle, b: contrastUpdateStyle };
+                 } else if (
+                     baseName === "All Employee groups (split by comma or semicolon)" ||
+                     baseName === "All Employee Groups rates" ||
+                     baseName === "All Employee Groups rates valid from"
+                 ) {
+                     return { h: tealHeaderStyle, b: tealUpdateStyle };
+                 } else if (baseName.includes("Group Rate - ") || baseName.includes("Group Wage Type - ") || baseName.includes("Group Valid From - ") || baseName.includes("Group Salary Code - ")) {
                      isAlternating = true;
                      // Extract Group Name. 
-                     // Format: UPDATE - Group [Type] - Name
-                     const parts = headerName.split(' - ');
+                     // Format: [UPDATE - ]Group [Type] - Name
+                     const parts = baseName.split(' - ');
                      const name = parts[parts.length - 1];
                      
                      if (!groupSeen.has(name)) {
@@ -5815,10 +6266,15 @@ const App: React.FC = () => {
                      }
                      // Current group count determines color
                      if (groupCount % 2 === 0) useTeal = true;
-                 } else if (headerName.startsWith("UPDATE - Fixed Salary - ")) {
+                 } else if (baseName.startsWith("Fixed Salary - ")) {
                      return { 
                          h: { ...normalStyle, fill: { fgColor: { rgb: "C0C2E8" } } }, 
                          b: { ...updateStyle, fill: { fgColor: { rgb: "D9DAF0" } } } 
+                     };
+                 } else if (SALARY_ALLOC_ALL_LABELS_LOWER.includes(baseName.toLowerCase())) {
+                     return { 
+                         h: { ...normalStyle, fill: { fgColor: { rgb: "C8A8DC" } } }, 
+                         b: { ...updateStyle, fill: { fgColor: { rgb: "F5E6FF" } } } 
                      };
                  }
                  
@@ -5829,7 +6285,7 @@ const App: React.FC = () => {
                  return null;
             };
 
-            const colStyleMap = headers.map(h => getColStyle(h));
+            const colStyleMap = headers.map((h, idx) => getColStyle(h, idx));
 
             for (let R = range.s.r; R <= range.e.r; ++R) {
                 for (let C = range.s.c; C <= range.e.c; ++C) {
@@ -5837,7 +6293,9 @@ const App: React.FC = () => {
                     if (!ws[cellRef]) ws[cellRef] = { t: 's', v: '' }; 
                     
                     const headerName = headers[C];
-                    const isUpdateCol = headerName && headerName.startsWith("UPDATE - ");
+                    const isUpdateCol = populateData
+                        ? Boolean(headerName && headerName.startsWith("UPDATE - "))
+                        : C >= 5;
                     const customStyles = colStyleMap[C];
                     
                     if (R === 0) {
@@ -5876,7 +6334,7 @@ const App: React.FC = () => {
 
             // --- Instructions Sheet ---
             const wsInfo = XLSX.utils.aoa_to_sheet(instructionRows);
-            wsInfo['!cols'] = [{ wch: 35 }, { wch: 30 }, { wch: 10 }, { wch: 20 }, { wch: 60 }];
+            wsInfo['!cols'] = [{ wch: 48 }, { wch: 34 }, { wch: 10 }, { wch: 28 }, { wch: 80 }];
             
             const infoRange = XLSX.utils.decode_range(wsInfo['!ref']);
             const fieldDefStyle = {
@@ -5970,10 +6428,10 @@ const App: React.FC = () => {
 
                 for (let i = 0; i < rawHeaders.length; i++) {
                     let orig = rawHeaders[i];
-                    if (orig === undefined || orig === null || String(orig).trim() === '') {
+                    if (orig === undefined || orig === null || cleanCellString(String(orig)) === '') {
                         orig = `Column${i}`;
                     } else {
-                        orig = String(orig).normalize('NFKC').trim();
+                        orig = cleanCellString(String(orig));
                     }
                     const lower = orig.toLowerCase();
                     
@@ -6026,11 +6484,11 @@ const App: React.FC = () => {
                     const rowObj: any = {};
                     let hasData = false;
                     for (let c = 0; c < dedupedHeaders.length; c++) {
-                        if (rowArray[c] !== undefined && rowArray[c] !== null && String(rowArray[c]).trim() !== "") {
-                            let cellValue = rowArray[c];
-                            if (typeof cellValue === 'string') {
-                                cellValue = cellValue.normalize('NFKC').trim();
-                            }
+                        let cellValue = rowArray[c];
+                        if (typeof cellValue === 'string') {
+                            cellValue = cleanCellString(cellValue);
+                        }
+                        if (cellValue !== undefined && cellValue !== null && cleanCellString(String(cellValue)) !== "") {
                             rowObj[dedupedHeaders[c]] = cellValue;
                             hasData = true;
                         }
@@ -6168,12 +6626,20 @@ const App: React.FC = () => {
         add("Fixed Salary - Salary Code");
         add("Fixed Salary - valid from");
 
+        // Salary Allocation
+        add(SALARY_ALLOC_TYPE_LABEL);
+        add(SALARY_ALLOC_RESET_DAY_LABEL);
+        add(SALARY_ALLOC_BUSINESS_DAYS_LABEL);
+        add(SALARY_ALLOC_BUSINESS_DAYS_DEPT_LABEL);
+
         // Skills
+        targets.push({ key: 'ALL_SKILLS', label: '✨ Skills (split by comma or semicolon)' });
         defs.skills.forEach(s => add(`Skill - ${s.name.trim()}`));
 
         // Departments
         targets.push({ key: 'ALL_DEPARTMENTS', label: '✨ All Departments (split by comma/semicolon)' });
         targets.push({ key: 'ALL_DEPARTMENTS_ADD_REMOVE', label: '✨ All Departments - Add/Remove (x or REMOVE)' });
+        targets.push({ key: 'PRIMARY_DEPARTMENT', label: '✨ Primary Department' });
         defs.departments.forEach(d => add(`Department - ${d.name.trim()}`));
 
         // Groups (Generic for custom mapping is tricky, stick to simple ones first or list them all)
@@ -6422,7 +6888,7 @@ const App: React.FC = () => {
                 if (nameCol1 && !usedCols.includes(nameCol1)) usedCols.push(nameCol1);
             }
 
-            ['Planday Employee ID', 'First Name', 'Last Name', 'Salary Identifier (Payroll ID)', 'Username (Email)', 'Username', 'User Name', 'Email'].forEach(c => {
+            ['Planday Employee ID', 'First Name', 'Last Name', 'Salary Identifier (Payroll ID)', 'Username (Email)'].forEach(c => {
                 if (!usedCols.includes(c)) usedCols.push(c);
             });
 
@@ -6678,6 +7144,10 @@ const App: React.FC = () => {
                 Object.keys(newJson[err.rawRowIndex]).forEach(k => {
                     if (k.toLowerCase().includes('fixed salary')) delete newJson[err.rawRowIndex][k];
                 });
+            } else if (err.fullKey === 'SALARY_ALLOCATION_TYPE_MISSING' || err.fullKey === 'SALARY_ALLOCATION_BUSINESS_DAYS_MISSING') {
+                SALARY_ALLOC_ALL_KEYS.forEach(k => {
+                    delete newJson[err.rawRowIndex][k];
+                });
             } else if (err.fullKey?.startsWith('GROUP_MISSING_')) {
                 const gName = err.fullKey.replace('GROUP_MISSING_', '').toLowerCase();
                 Object.keys(newJson[err.rawRowIndex]).forEach(k => {
@@ -6702,15 +7172,15 @@ const App: React.FC = () => {
             if (!prev) return prev;
             const newJson = [...prev];
             updates.forEach(u => {
-                let valToSet = u.newValue;
+                let valToSet = cleanCellString(u.newValue);
                 const lowerKey = u.fullKey.trim().toLowerCase();
-                if (lowerKey === 'update - mobile' && u.newValue.toUpperCase() !== 'REMOVE' && u.newValue.toUpperCase() !== 'DELETE') {
-                    valToSet = u.newValue.replace(/\s+/g, '');
+                if (lowerKey === 'update - mobile' && valToSet.toUpperCase() !== 'REMOVE' && valToSet.toUpperCase() !== 'DELETE') {
+                    valToSet = valToSet.replace(/\s+/g, '');
                 } else if (lowerKey.startsWith('update - department - ')) {
-                    const lowerVal = u.newValue.trim().toLowerCase();
+                    const lowerVal = valToSet.toLowerCase();
                     if (lowerVal === 'x' || lowerVal === 'xx') {
                         valToSet = lowerVal;
-                    } else if (u.newValue.trim().toUpperCase() === 'REMOVE') {
+                    } else if (valToSet.toUpperCase() === 'REMOVE') {
                         valToSet = 'REMOVE';
                     }
                 }
@@ -6894,16 +7364,33 @@ const App: React.FC = () => {
                                     const marker = match[2].trim().toLowerCase();
                                     specificAction = marker === 'xx' ? 'xx' : (marker === 'remove' ? 'REMOVE' : 'x');
                                 }
-                                const matchingDept = definitions?.departments.find(d => d.name.toLowerCase() === cleanDept.toLowerCase());
+                                const matchingDept = definitions?.departments.find(d => d.name.trim().toLowerCase() === cleanDept.toLowerCase());
                                 if (matchingDept) {
                                     newRow[`UPDATE - Department - ${matchingDept.name.trim()}`] = specificAction;
+                                }
+                            });
+                        } else if (targetKey === 'ALL_SKILLS') {
+                            const val = String(row[header] || '');
+                            const skillNames = val.split(/[,;]/).map(s => s.trim()).filter(Boolean);
+                            skillNames.forEach(skillStr => {
+                                let cleanSkill = skillStr;
+                                let specificAction = 'x';
+                                const match = skillStr.match(/^(.*?)\s*\((\s*(?:x|REMOVE)\s*)\)$/i);
+                                if (match) {
+                                    cleanSkill = match[1].trim();
+                                    const marker = match[2].trim().toLowerCase();
+                                    specificAction = marker === 'remove' ? 'REMOVE' : 'x';
+                                }
+                                const matchingSkill = definitions?.skills.find(s => s.name.trim().toLowerCase() === cleanSkill.toLowerCase());
+                                if (matchingSkill) {
+                                    newRow[`UPDATE - Skill - ${matchingSkill.name.trim()}`] = specificAction;
                                 }
                             });
                         } else if (targetKey === 'ALL_EMPLOYEE_GROUPS') {
                             const val = String(row[header] || '');
                             const groupNames = val.split(/[,;]/).map(d => d.trim()).filter(Boolean);
                             groupNames.forEach(groupName => {
-                                const matchingGroup = definitions?.employeeGroups.find(g => g.name.toLowerCase() === groupName.toLowerCase());
+                                const matchingGroup = definitions?.employeeGroups.find(g => g.name.trim().toLowerCase() === groupName.toLowerCase());
                                 if (matchingGroup) {
                                     newRow[`UPDATE - Group Rate - ${matchingGroup.name.trim()}`] = "x";
                                     groupOrderForRates.push(matchingGroup.name.trim());
@@ -6915,15 +7402,28 @@ const App: React.FC = () => {
                     // Map fields - Pass 2: Specific target keys (so they can overwrite the default "x" with "" if blank)
                     mappedHeaders.forEach(header => {
                         const targetKey = mapping.get(header);
-                        if (targetKey && targetKey !== 'IDENTITY_IGNORE' && targetKey !== 'ALL_DEPARTMENTS' && targetKey !== 'ALL_DEPARTMENTS_ADD_REMOVE' && targetKey !== 'ALL_EMPLOYEE_GROUPS' && targetKey !== 'ALL_EMPLOYEE_GROUPS_RATES' && targetKey !== 'ALL_EMPLOYEE_GROUPS_RATES_VALID_FROM' && targetKey !== 'ALL_WAGE_SALARY_VALID_FROM') {
-                            newRow[targetKey] = row[header];
+                        if (targetKey && targetKey !== 'IDENTITY_IGNORE' && targetKey !== 'ALL_DEPARTMENTS' && targetKey !== 'ALL_DEPARTMENTS_ADD_REMOVE' && targetKey !== 'PRIMARY_DEPARTMENT' && targetKey !== 'ALL_SKILLS' && targetKey !== 'ALL_EMPLOYEE_GROUPS' && targetKey !== 'ALL_EMPLOYEE_GROUPS_RATES' && targetKey !== 'ALL_EMPLOYEE_GROUPS_RATES_VALID_FROM' && targetKey !== 'ALL_WAGE_SALARY_VALID_FROM') {
+                            const rawCell = row[header];
+                            newRow[targetKey] = typeof rawCell === 'string' ? cleanCellString(rawCell) : rawCell;
                         }
                     });
 
                     // Carry over any existing UPDATE - columns from the file (e.g. from dedicated update template)
+                    // Exclude columns handled by explicit field mappings or single-column multi-value template headers
                     Object.keys(row).forEach(k => {
-                        if (k.startsWith('UPDATE - ') && newRow[k] === undefined && row[k] !== undefined && row[k] !== null && String(row[k]).trim() !== '') {
-                            newRow[k] = row[k];
+                        if (mapping.has(k)) return;
+                        const cleanK = k.replace(/^UPDATE\s*-\s*/i, '').trim().toLowerCase();
+                        if (
+                            cleanK === 'all departments (split by comma/semicolon)' ||
+                            cleanK === 'all departments (split by comma/semicolon' ||
+                            cleanK === 'primary department' ||
+                            cleanK === 'all employee groups (split by comma or semicolon)' ||
+                            cleanK === 'all employee groups rates' ||
+                            cleanK === 'all employee groups rates valid from' ||
+                            cleanK === 'skills (split by comma or semicolon)'
+                        ) return;
+                        if (k.startsWith('UPDATE - ') && newRow[k] === undefined && row[k] !== undefined && row[k] !== null && cleanCellString(String(row[k])) !== '') {
+                            newRow[k] = typeof row[k] === 'string' ? cleanCellString(row[k]) : row[k];
                         }
                     });
 
@@ -6951,6 +7451,28 @@ const App: React.FC = () => {
                                     newRow[k] = lower;
                                 } else if (strVal.toUpperCase() === 'REMOVE') {
                                     newRow[k] = 'REMOVE';
+                                }
+                            }
+                        }
+                    });
+
+                    // Apply Primary Department column (sets the matched department to 'xx' after department columns are mapped)
+                    mappedHeaders.forEach(header => {
+                        const targetKey = mapping.get(header);
+                        if (targetKey === 'PRIMARY_DEPARTMENT') {
+                            const val = String(row[header] || '').trim();
+                            if (val) {
+                                const matchingDept = definitions?.departments.find(d => d.name.trim().toLowerCase() === val.toLowerCase());
+                                if (matchingDept) {
+                                    const primaryKey = `UPDATE - Department - ${matchingDept.name.trim()}`;
+                                    Object.keys(newRow).forEach(k => {
+                                        if (k.toLowerCase().startsWith('update - department - ') && k.toLowerCase() !== primaryKey.toLowerCase()) {
+                                            if (String(newRow[k] || '').trim().toLowerCase() === 'xx') {
+                                                newRow[k] = 'x';
+                                            }
+                                        }
+                                    });
+                                    newRow[primaryKey] = 'xx';
                                 }
                             }
                         }
@@ -7034,7 +7556,7 @@ const App: React.FC = () => {
                 }
 
                 // Detect individual Department column structure in exact file column order
-                const fileHeaderOrder = getNonEmptyHeaders(unmappedJson);
+                const fileHeaderOrder = getFieldMappingHeaders(unmappedJson, originalFileHeaders);
                 const orderedIndividualDeptCols: string[] = [];
                 const seenDeptColsLower = new Set<string>();
                 const pushDeptCol = (colKey: string) => {
@@ -7114,7 +7636,7 @@ const App: React.FC = () => {
             return;
         }
         
-        const customFieldMap = new Map<string, FieldDefinition>(definitions.customFields.map(f => [f.description.toLowerCase(), f] as [string, FieldDefinition]));
+        const customFieldMap = new Map<string, FieldDefinition>(definitions.customFields.map(f => [cleanCellString(f.description).toLowerCase(), f] as [string, FieldDefinition]));
 
         const dateKeys: string[] = [];
         if (json.length > 0) {
@@ -7170,7 +7692,7 @@ const App: React.FC = () => {
             primaryDeptCheckCompletedRef.current = true;
         }
 
-        const customFieldMap = new Map<string, FieldDefinition>(definitions.customFields.map(f => [f.description.toLowerCase(), f] as [string, FieldDefinition]));
+        const customFieldMap = new Map<string, FieldDefinition>(definitions.customFields.map(f => [cleanCellString(f.description).toLowerCase(), f] as [string, FieldDefinition]));
 
         const dateKeys: string[] = [];
         if (json.length > 0) {
@@ -7281,19 +7803,19 @@ const App: React.FC = () => {
         const validGenders = ['Male', 'Female'];
         const genderSet = new Set(validGenders.map(g => g.toLowerCase()));
 
-        const empTypeMap = new Map<string, string>(definitions.employeeTypes.map(e => [e.name.toLowerCase(), e.name]));
+        const empTypeMap = new Map<string, string>(definitions.employeeTypes.map(e => [cleanCellString(e.name).toLowerCase(), e.name]));
         const empTypeNames = Array.from(empTypeMap.values());
 
-        const ruleMap = new Map<string, string>(definitions.contractRules.map(c => [c.name.toLowerCase(), c.name]));
+        const ruleMap = new Map<string, string>(definitions.contractRules.map(c => [cleanCellString(c.name).toLowerCase(), c.name]));
         const ruleNames = Array.from(ruleMap.values());
         
-        const supervisorMap = new Map<string, string>(definitions.supervisors.map(s => [s.name.toLowerCase(), s.name]));
+        const supervisorMap = new Map<string, string>(definitions.supervisors.map(s => [cleanCellString(s.name).toLowerCase(), s.name]));
         const supervisorNames = Array.from(supervisorMap.values());
 
-        const salaryTypeMap = new Map<string, string>(definitions.salaryTypes.map(s => [s.name.toLowerCase(), s.name]));
+        const salaryTypeMap = new Map<string, string>(definitions.salaryTypes.map(s => [cleanCellString(s.name).toLowerCase(), s.name]));
         const salaryTypeNames = Array.from(salaryTypeMap.values());
 
-        const customFieldMap = new Map<string, FieldDefinition>(definitions.customFields.map(f => [f.description.toLowerCase(), f] as [string, FieldDefinition]));
+        const customFieldMap = new Map<string, FieldDefinition>(definitions.customFields.map(f => [cleanCellString(f.description).toLowerCase(), f] as [string, FieldDefinition]));
 
         const SUPPORTED_COUNTRIES = ["DK", "UK", "NO", "SE", "DE", "US", "PL", "VN", "FR", "ES", "GL", "IT", "NL", "CH", "BE", "AT", "FI", "IS", "AU", "LT", "AR", "BS", "BB", "BY", "BR", "BG", "KH", "CA", "CL", "CN", "CZ", "DO", "EC", "EG", "EE", "FK", "GE", "GR", "GD", "HK", "HU", "IN", "IE", "IL", "JM", "JP", "KR", "KW", "LV", "LB", "LU", "MO", "MY", "MV", "MT", "MX", "MA", "NZ", "PY", "PE", "PH", "PT", "PR", "RO", "RU", "SG", "ZA", "LK", "TW", "TH", "TN", "TR", "UA", "AE", "UY", "VE", "GI", "FO", "NG", "SK", "NP", "GH", "ER", "ML", "TZ", "IR", "PK", "SY", "AL", "ID", "RS", "HR", "SI", "TT", "BA", "MK", "ME", "XK", "SL", "BO", "DZ", "CI", "BD", "CY", "MW", "MN", "CM", "UG", "QA", "CG", "KE", "SA", "CO", "MM", "GM", "FJ", "ZW", "SD", "AO", "YE", "MU", "RW", "BW", "RE", "HN", "ET", "LY", "MD", "SO", "AF", "CU", "CR", "ZM", "IQ", "LC", "SN", "LA", "GN"];
         const countryCodeList: string[] = SUPPORTED_COUNTRIES;
@@ -7349,6 +7871,11 @@ const App: React.FC = () => {
 
             let hasFixedSalary = false;
             const fixedSalaryFields = { period: false, hours: false, amount: false };
+            let hasSalaryAllocationDetail = false;
+            let hasSalaryAllocationType = false;
+            let salaryAllocationTypeVal: SalaryAllocationCostType | null = null;
+            let hasBusinessDaysVal = false;
+            let hasBusinessDaysDeptVal = false;
             const groupPresence = new Map<string, { rate: boolean, wageType: boolean }>();
             let primaryDeptKeys: {key: string, val: string, header: string}[] = [];
 
@@ -7356,11 +7883,11 @@ const App: React.FC = () => {
                 if (!key.startsWith('UPDATE - ')) return;
                 
                 const rawVal = row[key];
-                if (rawVal === undefined || rawVal === null || String(rawVal).trim() === "") return;
+                if (rawVal === undefined || rawVal === null || cleanCellString(String(rawVal)) === "") return;
                 
-                const val = String(rawVal).trim();
+                const val = cleanCellString(String(rawVal));
                 const lowerVal = val.toLowerCase();
-                const headerName = key.substring(9).trim();
+                const headerName = cleanCellString(key.substring(9));
                 const lowerHeader = headerName.toLowerCase();
 
                 // Track Fixed Salary fields
@@ -7369,6 +7896,22 @@ const App: React.FC = () => {
                     if (lowerHeader.includes('period')) fixedSalaryFields.period = true;
                     if (lowerHeader.includes('hours')) fixedSalaryFields.hours = true;
                     if (lowerHeader.includes('amount')) fixedSalaryFields.amount = true;
+                }
+
+                // Track Salary Allocation fields
+                if (lowerHeader === SALARY_ALLOC_TYPE_LABEL.toLowerCase()) {
+                    if (val !== '-') {
+                        hasSalaryAllocationType = true;
+                        salaryAllocationTypeVal = parseSalaryAllocationType(val);
+                    }
+                } else if (lowerHeader === SALARY_ALLOC_RESET_DAY_LABEL.toLowerCase()) {
+                    hasSalaryAllocationDetail = true;
+                } else if (lowerHeader === SALARY_ALLOC_BUSINESS_DAYS_LABEL.toLowerCase()) {
+                    hasSalaryAllocationDetail = true;
+                    hasBusinessDaysVal = true;
+                } else if (lowerHeader === SALARY_ALLOC_BUSINESS_DAYS_DEPT_LABEL.toLowerCase()) {
+                    hasSalaryAllocationDetail = true;
+                    hasBusinessDaysDeptVal = true;
                 }
 
                 // Track Group fields
@@ -7519,7 +8062,7 @@ const App: React.FC = () => {
                     if (def) {
                         if (def.type === 'Dropdown' && def.dropdownOptions && def.dropdownOptions.length > 0) {
                             const validOptions = def.dropdownOptions;
-                            const validOptionsLower = new Set(validOptions.map(o => o.toLowerCase()));
+                            const validOptionsLower = new Set(validOptions.map(o => cleanCellString(o).toLowerCase()));
                             
                             if (lowerVal !== 'remove' && !validOptionsLower.has(lowerVal)) {
                                  errors.push({
@@ -7644,6 +8187,64 @@ const App: React.FC = () => {
                             field: 'Fixed Salary - Expected working hours',
                             value: val,
                             allowed: ['Numeric hours without letters (e.g. 160 or 160.5)']
+                        });
+                    }
+                }
+
+                // 11b. Salary Allocation fields
+                else if (lowerHeader === SALARY_ALLOC_TYPE_LABEL.toLowerCase()) {
+                    if (val !== '-' && !parseSalaryAllocationType(val)) {
+                        errors.push({
+                            rawRowIndex: rowIndex,
+                            fullKey: key,
+                            row: rowNum,
+                            employeeName: empName,
+                            field: SALARY_ALLOC_TYPE_LABEL,
+                            value: val,
+                            allowed: SALARY_ALLOC_DROPDOWN_OPTIONS
+                        });
+                    }
+                }
+                else if (lowerHeader === SALARY_ALLOC_RESET_DAY_LABEL.toLowerCase()) {
+                    const num = Number(val);
+                    if (!/^\d+$/.test(val) || !Number.isInteger(num) || num < 1 || num > 31) {
+                        errors.push({
+                            rawRowIndex: rowIndex,
+                            fullKey: key,
+                            row: rowNum,
+                            employeeName: empName,
+                            field: SALARY_ALLOC_RESET_DAY_LABEL,
+                            value: val,
+                            allowed: ['Numeric day of month between 1 and 31 (or leave blank to default to 1)']
+                        });
+                    }
+                }
+                else if (lowerHeader === SALARY_ALLOC_BUSINESS_DAYS_LABEL.toLowerCase()) {
+                    const days = val.split(/[,;]/).map(d => d.trim().toLowerCase()).filter(Boolean);
+                    const invalidDays = days.filter(d => !(VALID_WEEKDAYS as readonly string[]).includes(d));
+                    if (invalidDays.length > 0) {
+                        errors.push({
+                            rawRowIndex: rowIndex,
+                            fullKey: key,
+                            row: rowNum,
+                            employeeName: empName,
+                            field: SALARY_ALLOC_BUSINESS_DAYS_LABEL,
+                            value: val,
+                            allowed: ['Comma-separated weekdays (monday, tuesday, wednesday, thursday, friday, saturday, sunday)']
+                        });
+                    }
+                }
+                else if (lowerHeader === SALARY_ALLOC_BUSINESS_DAYS_DEPT_LABEL.toLowerCase()) {
+                    const deptSet = new Set(definitions.departments.map(d => cleanCellString(d.name).toLowerCase()));
+                    if (!deptSet.has(val.toLowerCase())) {
+                        errors.push({
+                            rawRowIndex: rowIndex,
+                            fullKey: key,
+                            row: rowNum,
+                            employeeName: empName,
+                            field: SALARY_ALLOC_BUSINESS_DAYS_DEPT_LABEL,
+                            value: val,
+                            allowed: definitions.departments.map(d => d.name)
                         });
                     }
                 }
@@ -7796,6 +8397,30 @@ const App: React.FC = () => {
                 }
             }
 
+            if (hasSalaryAllocationDetail && !hasSalaryAllocationType) {
+                errors.push({
+                    rawRowIndex: rowIndex,
+                    fullKey: 'SALARY_ALLOCATION_TYPE_MISSING',
+                    row: rowNum,
+                    employeeName: empName,
+                    field: SALARY_ALLOC_TYPE_LABEL,
+                    value: "Missing Salary allocation type",
+                    allowed: ["Must provide Salary allocation type when setting Salary allocation options"]
+                });
+            }
+
+            if (salaryAllocationTypeVal === 'BusinessDays' && (!hasBusinessDaysVal || !hasBusinessDaysDeptVal)) {
+                errors.push({
+                    rawRowIndex: rowIndex,
+                    fullKey: 'SALARY_ALLOCATION_BUSINESS_DAYS_MISSING',
+                    row: rowNum,
+                    employeeName: empName,
+                    field: `${SALARY_ALLOC_BUSINESS_DAYS_LABEL} / ${SALARY_ALLOC_BUSINESS_DAYS_DEPT_LABEL}`,
+                    value: "Missing Required Business Days Fields",
+                    allowed: [`Must provide both "${SALARY_ALLOC_BUSINESS_DAYS_LABEL}" and "${SALARY_ALLOC_BUSINESS_DAYS_DEPT_LABEL}" when Salary allocation type is Business days`]
+                });
+            }
+
             groupPresence.forEach((presence, groupName) => {
                 if (!presence.rate || !presence.wageType) {
                     errors.push({
@@ -7856,14 +8481,14 @@ const App: React.FC = () => {
 
             setLoadingText("Processing data...");
 
-        const deptMap = new Map<string, number>(definitions.departments.map(d => [d.name.trim().toLowerCase(), d.id] as [string, number]));
-        const groupMap = new Map<string, number>(definitions.employeeGroups.map(g => [g.name.trim().toLowerCase(), g.id] as [string, number]));
-        const skillMap = new Map<string, number>(definitions.skills.map(s => [s.name.trim().toLowerCase(), s.id] as [string, number]));
-        const typeMap = new Map<string, number>(definitions.employeeTypes.map(t => [t.name.trim().toLowerCase(), t.id] as [string, number]));
-        const salaryTypeMap = new Map<string, number>(definitions.salaryTypes.map(t => [t.name.trim().toLowerCase(), t.id] as [string, number]));
-        const ruleMap = new Map<string, number>(definitions.contractRules.map(r => [r.name.trim().toLowerCase(), r.id] as [string, number]));
-        const supervisorMap = new Map<string, number>(definitions.supervisors.map(s => [s.name.trim().toLowerCase(), s.id] as [string, number]));
-        const customFieldMap = new Map<string, FieldDefinition>(definitions.customFields.map(f => [f.description.trim().toLowerCase(), f] as [string, FieldDefinition]));
+        const deptMap = new Map<string, number>(definitions.departments.map(d => [cleanCellString(d.name).toLowerCase(), d.id] as [string, number]));
+        const groupMap = new Map<string, number>(definitions.employeeGroups.map(g => [cleanCellString(g.name).toLowerCase(), g.id] as [string, number]));
+        const skillMap = new Map<string, number>(definitions.skills.map(s => [cleanCellString(s.name).toLowerCase(), s.id] as [string, number]));
+        const typeMap = new Map<string, number>(definitions.employeeTypes.map(t => [cleanCellString(t.name).toLowerCase(), t.id] as [string, number]));
+        const salaryTypeMap = new Map<string, number>(definitions.salaryTypes.map(t => [cleanCellString(t.name).toLowerCase(), t.id] as [string, number]));
+        const ruleMap = new Map<string, number>(definitions.contractRules.map(r => [cleanCellString(r.name).toLowerCase(), r.id] as [string, number]));
+        const supervisorMap = new Map<string, number>(definitions.supervisors.map(s => [cleanCellString(s.name).toLowerCase(), s.id] as [string, number]));
+        const customFieldMap = new Map<string, FieldDefinition>(definitions.customFields.map(f => [cleanCellString(f.description).toLowerCase(), f] as [string, FieldDefinition]));
 
         // Pre-scan for pending supervisors (marked with 'x' in this file)
         const pendingSupervisors = new Set<string>();
@@ -7961,15 +8586,15 @@ const App: React.FC = () => {
                 if (key.includes("Group Rate - ") || key.includes("Group Wage Type - ") || key.includes("Group Valid From - ") || key.includes("Group Salary Code - ")) return;
 
                 const rawVal = row[key];
-                if (rawVal === undefined || rawVal === null || String(rawVal).trim() === "") return;
+                if (rawVal === undefined || rawVal === null || cleanCellString(String(rawVal)) === "") return;
                 
-                const val = String(rawVal).trim();
+                const val = cleanCellString(String(rawVal));
                 const isDelete = val.toUpperCase() === 'REMOVE' || val.toUpperCase() === 'DELETE';
                 const isRemove = val.toUpperCase() === 'REMOVE';
-                const headerName = key.substring(9).trim();
+                const headerName = cleanCellString(key.substring(9));
                 const lowerHeader = headerName.toLowerCase();
 
-                if (lowerHeader === 'email') { mainPayload.email = val; review.changes.push(`Email -> ${val}`); review.payloads.username = val; }
+                if (lowerHeader === 'email') { review.changes.push(`Email -> ${val}`); review.payloads.username = val; }
                 else if (lowerHeader === 'jobtitle') { mainPayload.jobTitle = isDelete ? "" : val; review.changes.push(`Job Title -> ${isDelete ? 'REMOVE' : val}`); }
                 else if (lowerHeader === 'birth date') { 
                     mainPayload.birthDate = isDelete ? null : parseAndLogDate(rawVal, headerName, key); 
@@ -8079,6 +8704,11 @@ const App: React.FC = () => {
                     const def = customFieldMap.get(lowerHeader)!;
                     let apiVal: any = val;
                     
+                    if (def.type === 'Dropdown' && def.dropdownOptions && def.dropdownOptions.length > 0 && !isDelete) {
+                        const matchedOpt = def.dropdownOptions.find(o => cleanCellString(o).toLowerCase() === val.toLowerCase());
+                        if (matchedOpt !== undefined) apiVal = matchedOpt;
+                    }
+                    
                     if (def.type === 'Boolean') {
                          const v = val.toLowerCase();
                          apiVal = (v === 'true' || v === 'x' || v === 'yes');
@@ -8171,6 +8801,62 @@ const App: React.FC = () => {
                 }
             });
 
+            // Parse Salary Allocation columns (assembled per row so column order does not matter)
+            const rawAllocType = row[SALARY_ALLOC_TYPE_KEY] !== undefined && row[SALARY_ALLOC_TYPE_KEY] !== null
+                ? cleanCellString(String(row[SALARY_ALLOC_TYPE_KEY]))
+                : '';
+            if (rawAllocType && rawAllocType !== '-') {
+                const parsedCostAlloc = parseSalaryAllocationType(rawAllocType);
+                if (parsedCostAlloc) {
+                    const rawResetDay = row[SALARY_ALLOC_RESET_DAY_KEY] !== undefined && row[SALARY_ALLOC_RESET_DAY_KEY] !== null
+                        ? cleanCellString(String(row[SALARY_ALLOC_RESET_DAY_KEY]))
+                        : '';
+                    const rawBizDays = row[SALARY_ALLOC_BUSINESS_DAYS_KEY] !== undefined && row[SALARY_ALLOC_BUSINESS_DAYS_KEY] !== null
+                        ? cleanCellString(String(row[SALARY_ALLOC_BUSINESS_DAYS_KEY]))
+                        : '';
+                    const rawBizDept = row[SALARY_ALLOC_BUSINESS_DAYS_DEPT_KEY] !== undefined && row[SALARY_ALLOC_BUSINESS_DAYS_DEPT_KEY] !== null
+                        ? cleanCellString(String(row[SALARY_ALLOC_BUSINESS_DAYS_DEPT_KEY]))
+                        : '';
+
+                    const needsDayOfMonth = parsedCostAlloc === 'MonthlySalary' || parsedCostAlloc === 'BusinessDays';
+                    let dayOfMonth: number | undefined = undefined;
+                    if (needsDayOfMonth) {
+                        const parsedDay = rawResetDay ? parseInt(rawResetDay, 10) : NaN;
+                        dayOfMonth = (!isNaN(parsedDay) && parsedDay >= 1 && parsedDay <= 31) ? parsedDay : 1;
+                    }
+
+                    const businessDays = rawBizDays
+                        ? rawBizDays.split(/[,;]/).map(d => d.trim().toLowerCase()).filter(Boolean)
+                        : undefined;
+
+                    let businessDaysDepartmentId: number | undefined = undefined;
+                    if (rawBizDept) {
+                        const matchedDept = definitions.departments.find(
+                            d => cleanCellString(d.name).toLowerCase() === rawBizDept.toLowerCase()
+                        );
+                        if (matchedDept) {
+                            businessDaysDepartmentId = matchedDept.id;
+                        }
+                    }
+
+                    review.payloads.salaryAllocation = {
+                        costAllocation: parsedCostAlloc,
+                        ...(dayOfMonth !== undefined ? { dayOfMonth } : {}),
+                        ...(businessDays && businessDays.length > 0 ? { businessDays } : {}),
+                        ...(rawBizDept ? { businessDaysDepartment: rawBizDept } : {}),
+                        ...(businessDaysDepartmentId !== undefined ? { businessDaysDepartmentId } : {}),
+                    };
+
+                    const labelStr = mapCostAllocationToLabel(parsedCostAlloc);
+                    const details: string[] = [];
+                    if (dayOfMonth !== undefined) details.push(`Reset day: ${dayOfMonth}`);
+                    if (parsedCostAlloc === 'BusinessDays' && businessDays && businessDays.length > 0) details.push(`Days: ${businessDays.join(', ')}`);
+                    if (parsedCostAlloc === 'BusinessDays' && rawBizDept) details.push(`Dept: ${rawBizDept}`);
+                    const detailStr = details.length > 0 ? ` (${details.join(', ')})` : '';
+                    review.changes.push(`Salary allocation -> ${labelStr}${detailStr}`);
+                }
+            }
+
             if (Object.keys(mainPayload).length > 0) review.payloads.main = mainPayload;
 
             if (primaryDeptCount > 1) {
@@ -8216,6 +8902,7 @@ const App: React.FC = () => {
             supervisor: { success: true, message: 'Skipped' },
             contract: { success: true, message: 'Skipped' },
             salary: { success: true, message: 'Skipped' },
+            salaryAllocation: { success: true, message: 'Skipped' },
             rates: { success: true, message: 'Skipped' }
         };
         let overallSuccess = true;
@@ -8433,12 +9120,20 @@ const App: React.FC = () => {
                 }
             }
 
+            // 7. Salary allocation (deferred to final pass after all fixed salaries are updated)
+            if (payloads.salaryAllocation) {
+                updateResults.salaryAllocation = { success: true, message: 'Pending Salary allocation...' };
+            }
+
             item.results = updateResults;
             
             // Determine overall status
             const hasPending = Object.values(updateResults).some((r: any) => r && r.message && r.message.includes('Pending'));
             if (hasPending) {
                  item.status = 'partial'; // Keep as partial/active if pending
+                 if (failureMessages.length > 0) {
+                     item.resultMessage = failureMessages.join('; ');
+                 }
             } else if (overallSuccess && failureMessages.length === 0) {
                 item.status = 'success';
                 item.resultMessage = 'All updates successful';
@@ -8474,6 +9169,7 @@ const App: React.FC = () => {
         }
 
         setIsLoading(true);
+        setLoadingText("Sending data to Planday...");
         setCurrentStep('processing');
         setProgress(0);
         setCompletedCount(0); // Reset count
@@ -8495,14 +9191,16 @@ const App: React.FC = () => {
         // Calculate total units of work:
         // 1 unit per employee row (Phase 1)
         // 1 additional unit per row that has a pending supervisor resolution (Phase 2)
+        // 2 additional units per row that has a salary allocation update (Phase 3 validFrom fetch + Phase 4 allocation PUT)
         const potentialPendingCount = queue.filter(r => r.payloads.pendingSupervisorName).length;
-        const totalUnits = queue.length + potentialPendingCount;
+        const potentialSalaryAllocCount = queue.filter(r => r.payloads.salaryAllocation).length;
+        const totalUnits = Math.max(1, queue.length + potentialPendingCount + (potentialSalaryAllocCount * 2));
         let unitsProcessed = 0;
         
         const tickProgress = () => {
             unitsProcessed++;
             // Calculate percentage based on total units of work
-            setProgress(Math.round((unitsProcessed / totalUnits) * 100));
+            setProgress(Math.min(100, Math.round((unitsProcessed / totalUnits) * 100)));
         };
 
         const worker = async (iterator: IterableIterator<[number, EmployeeUpdateReview]>) => {
@@ -8523,8 +9221,11 @@ const App: React.FC = () => {
                 
                 tickProgress(); // 1 unit done (Phase 1)
                 
-                // If NO pending supervisor, this row is fully complete visually
-                if (!updatedItem.payloads.pendingSupervisorName) {
+                const hasPendingSup = !!(updatedItem.payloads.pendingSupervisorName && updatedItem.results?.supervisor?.message.includes('Pending'));
+                const hasPendingAlloc = !!(updatedItem.payloads.salaryAllocation && updatedItem.results?.salaryAllocation?.message.includes('Pending'));
+                
+                // If NO pending follow-up phases, this row is fully complete visually
+                if (!hasPendingSup && !hasPendingAlloc) {
                     setCompletedCount(prev => prev + 1);
                     setLiveStats(prev => ({
                         ...prev,
@@ -8537,7 +9238,7 @@ const App: React.FC = () => {
             }
         };
 
-        // PHASE 1: Main Updates
+        // PHASE 1: Main Updates (includes Fixed Salary for all employees)
         const CONCURRENCY = 3; 
         const iterator = queue.entries();
         const workers = Array.from({ length: CONCURRENCY }, () => worker(iterator));
@@ -8560,6 +9261,8 @@ const App: React.FC = () => {
             const newSupervisorMap = new Map(newSupervisors.map((s: any) => [s.name.toLowerCase(), s.id]));
 
             for (const item of pendingItems) {
+                const hasPendingAlloc = !!(item.payloads.salaryAllocation && item.results?.salaryAllocation?.message.includes('Pending'));
+
                 if (abortRef.current) {
                     item.status = 'aborted';
                     item.resultMessage = 'Aborted by user';
@@ -8577,14 +9280,15 @@ const App: React.FC = () => {
                     try {
                         await updateEmployee(item.employeeId, { supervisorId: supId }, useValidation);
                         item.results!.supervisor = { success: true, message: 'Success' };
-                        // Re-evaluate overall status
-                        const failures = Object.values(item.results!).filter((r: any) => r && !r.success);
-                        if (failures.length === 0) {
-                            item.status = 'success';
-                            item.resultMessage = 'All updates successful';
-                        } else {
-                            const anySuccess = Object.values(item.results!).some((r: any) => r && r.success && r.message === 'Success');
-                            item.status = anySuccess ? 'partial' : 'error';
+                        if (!hasPendingAlloc) {
+                            const failures = Object.values(item.results!).filter((r: any) => r && !r.success);
+                            if (failures.length === 0) {
+                                item.status = 'success';
+                                item.resultMessage = 'All updates successful';
+                            } else {
+                                const anySuccess = Object.values(item.results!).some((r: any) => r && r.success && r.message === 'Success');
+                                item.status = anySuccess ? 'partial' : 'error';
+                            }
                         }
                     } catch (e: any) {
                         item.results!.supervisor = { success: false, message: `Assign failed: ${enrichError(e.message)}` };
@@ -8596,12 +9300,133 @@ const App: React.FC = () => {
                 }
                 
                 tickProgress(); // 1 unit done (Phase 2)
-                setCompletedCount(prev => prev + 1); // Row fully complete
-                setLiveStats(prev => ({
-                    ...prev,
-                    [item.status || 'pending']: (prev[(item.status || 'pending') as keyof typeof prev] || 0) + 1
-                }));
+                if (!hasPendingAlloc) {
+                    setCompletedCount(prev => prev + 1); // Row fully complete
+                    setLiveStats(prev => ({
+                        ...prev,
+                        [item.status || 'pending']: (prev[(item.status || 'pending') as keyof typeof prev] || 0) + 1
+                    }));
+                }
             }
+        }
+
+        // PHASE 3 & 4: Salary Allocation (Always executed as the final step after all fixed salaries are updated)
+        const salaryAllocItems = queue.filter(
+            item => item.payloads.salaryAllocation && item.results?.salaryAllocation?.message.includes('Pending') && item.status !== 'aborted'
+        );
+
+        if (salaryAllocItems.length > 0) {
+            // PHASE 3: Dedicated run to fetch freshly updated salary validFrom dates for all employees using today's date
+            setLoadingText("Fetching updated salary valid-from dates...");
+            const todayDate = getTodayYYYYMMDD();
+            const salaryValidFromMap = new Map<number, { validFrom: string | null; error?: string }>();
+
+            const fetchValidFromWorker = async (iter: IterableIterator<[number, EmployeeUpdateReview]>) => {
+                for (const [, item] of iter) {
+                    if (abortRef.current) {
+                        tickProgress();
+                        continue;
+                    }
+                    try {
+                        const res = await fetchEmployeeSalaryForDate(item.employeeId, todayDate);
+                        salaryValidFromMap.set(item.employeeId, res);
+                    } catch (e: any) {
+                        salaryValidFromMap.set(item.employeeId, {
+                            validFrom: null,
+                            error: `Failed to fetch salary validFrom: ${enrichError(e.message)}`
+                        });
+                    }
+                    tickProgress(); // 1 unit done (Phase 3)
+                    await new Promise(r => setTimeout(r, 150));
+                }
+            };
+
+            const phase3Iter = salaryAllocItems.entries();
+            const phase3Workers = Array.from({ length: CONCURRENCY }, () => fetchValidFromWorker(phase3Iter));
+            await Promise.all(phase3Workers);
+
+            // PHASE 4: Dedicated run to execute Salary Allocation PUT updates using the fetched validFrom dates
+            setLoadingText("Updating salary allocations...");
+
+            const updateSalaryAllocWorker = async (iter: IterableIterator<[number, EmployeeUpdateReview]>) => {
+                for (const [, item] of iter) {
+                    if (abortRef.current) {
+                        item.status = 'aborted';
+                        item.resultMessage = 'Aborted by user';
+                        setAbortedCount(prev => prev + 1);
+                        tickProgress();
+                        setCompletedCount(prev => prev + 1);
+                        setLiveStats(prev => ({ ...prev, aborted: (prev.aborted || 0) + 1 }));
+                        continue;
+                    }
+
+                    const allocPayload = item.payloads.salaryAllocation!;
+                    const fetched = salaryValidFromMap.get(item.employeeId);
+
+                    if (!fetched || !fetched.validFrom) {
+                        item.results!.salaryAllocation = {
+                            success: false,
+                            message: fetched?.error || 'Could not retrieve salary validFrom date.'
+                        };
+                    } else {
+                        try {
+                            let resolvedBizDeptId = allocPayload.businessDaysDepartmentId;
+                            if (resolvedBizDeptId === undefined && allocPayload.businessDaysDepartment) {
+                                const matchedDept = definitions.departments.find(
+                                    d => cleanCellString(d.name).toLowerCase() === allocPayload.businessDaysDepartment!.toLowerCase()
+                                );
+                                if (matchedDept) resolvedBizDeptId = matchedDept.id;
+                            }
+                            await updateSalaryAllocation(
+                                item.employeeId,
+                                allocPayload.costAllocation,
+                                fetched.validFrom,
+                                allocPayload.dayOfMonth,
+                                allocPayload.costAllocation === 'BusinessDays'
+                                    ? {
+                                        departmentId: resolvedBizDeptId,
+                                        businessDays: allocPayload.businessDays,
+                                    }
+                                    : undefined
+                            );
+                            item.results!.salaryAllocation = { success: true, message: 'Success' };
+                        } catch (e: any) {
+                            item.results!.salaryAllocation = {
+                                success: false,
+                                message: enrichError(e.message)
+                            };
+                        }
+                    }
+
+                    // Re-evaluate overall status across all steps
+                    const resultEntries = Object.entries(item.results || {});
+                    const failures = resultEntries.filter(([, r]) => r && !r.success);
+                    if (failures.length === 0) {
+                        item.status = 'success';
+                        item.resultMessage = 'All updates successful';
+                    } else {
+                        const anySuccess = resultEntries.some(([, r]) => r && r.success && r.message === 'Success');
+                        item.status = anySuccess ? 'partial' : 'error';
+                        item.resultMessage = failures.map(([k, r]) => {
+                            const label = k === 'salaryAllocation' ? 'Salary allocation' : k.charAt(0).toUpperCase() + k.slice(1);
+                            return `${label}: ${r!.message}`;
+                        }).join('; ');
+                    }
+
+                    tickProgress(); // 1 unit done (Phase 4)
+                    setCompletedCount(prev => prev + 1); // Row fully complete
+                    setLiveStats(prev => ({
+                        ...prev,
+                        [item.status || 'pending']: (prev[(item.status || 'pending') as keyof typeof prev] || 0) + 1
+                    }));
+
+                    await new Promise(r => setTimeout(r, 200));
+                }
+            };
+
+            const phase4Iter = salaryAllocItems.entries();
+            const phase4Workers = Array.from({ length: CONCURRENCY }, () => updateSalaryAllocWorker(phase4Iter));
+            await Promise.all(phase4Workers);
         }
 
         // Release Wake Lock
@@ -8765,10 +9590,12 @@ const App: React.FC = () => {
             // Wages & Salaries
             let wsStatus = 'Skipped';
             const salActive = res.salary && res.salary.message !== 'Skipped';
+            const salAllocActive = res.salaryAllocation && res.salaryAllocation.message !== 'Skipped';
             const ratesActive = res.rates && res.rates.message !== 'Skipped';
-            if (salActive || ratesActive) {
+            if (salActive || salAllocActive || ratesActive) {
                 const errs = [];
                 if (res.salary && !res.salary.success) errs.push(`Salary: ${res.salary.message}`);
+                if (res.salaryAllocation && !res.salaryAllocation.success) errs.push(`Salary allocation: ${res.salaryAllocation.message}`);
                 if (res.rates && !res.rates.success) errs.push(`Wages: ${res.rates.message}`);
                 wsStatus = errs.length > 0 ? errs.join('; ') : 'Success';
             }
@@ -8866,6 +9693,7 @@ const App: React.FC = () => {
                 // if (r.payloads.main.employeeGroups) r.payloads.main.employeeGroups.forEach((id: number) => usedKeys.add(`group_${id}`)); // Removed Group membership tracking in export
             }
             // Other payloads
+            if (r.payloads.username) usedKeys.add('sys_email');
             if (r.payloads.departments) Object.keys(r.payloads.departments).forEach(id => { if(id !== 'departments' && id !== 'primaryDepartmentId') usedKeys.add(`dept_${id}`); });
             if (r.payloads.skills) Object.keys(r.payloads.skills).forEach(id => { if(id !== 'skillIds' && id !== 'userName') usedKeys.add(`skill_${id}`); });
             // if (r.payloads.groups) Object.keys(r.payloads.groups).forEach(id => { if(id !== 'employeeGroups') usedKeys.add(`group_${id}`); // Removed Group membership tracking in export
@@ -8878,6 +9706,12 @@ const App: React.FC = () => {
                 usedKeys.add('salary_amount');
                 usedKeys.add('salary_code');
                 usedKeys.add('salary_from');
+            }
+            if (r.payloads.salaryAllocation) {
+                usedKeys.add('salalloc_type');
+                if (r.payloads.salaryAllocation.dayOfMonth !== undefined) usedKeys.add('salalloc_resetday');
+                if (r.payloads.salaryAllocation.businessDays && r.payloads.salaryAllocation.businessDays.length > 0) usedKeys.add('salalloc_bizdays');
+                if (r.payloads.salaryAllocation.businessDaysDepartment) usedKeys.add('salalloc_bizdept');
             }
             if (r.payloads.groupRates) {
                 r.payloads.groupRates.forEach((gr: any) => {
@@ -8919,6 +9753,10 @@ const App: React.FC = () => {
         if(usedKeys.has('salary_amount')) colDefs.push({ key: 'salary_amount', label: 'Fixed Salary - Amount' });
         if(usedKeys.has('salary_code')) colDefs.push({ key: 'salary_code', label: 'Fixed Salary - Code' });
         if(usedKeys.has('salary_from')) colDefs.push({ key: 'salary_from', label: 'Fixed Salary - From' });
+        if(usedKeys.has('salalloc_type')) colDefs.push({ key: 'salalloc_type', label: SALARY_ALLOC_TYPE_LABEL });
+        if(usedKeys.has('salalloc_resetday')) colDefs.push({ key: 'salalloc_resetday', label: SALARY_ALLOC_RESET_DAY_LABEL });
+        if(usedKeys.has('salalloc_bizdays')) colDefs.push({ key: 'salalloc_bizdays', label: SALARY_ALLOC_BUSINESS_DAYS_LABEL });
+        if(usedKeys.has('salalloc_bizdept')) colDefs.push({ key: 'salalloc_bizdept', label: SALARY_ALLOC_BUSINESS_DAYS_DEPT_LABEL });
 
         // 6. Skills
         definitions.skills.forEach(s => {
@@ -8971,7 +9809,14 @@ const App: React.FC = () => {
                 let isSpecificFieldFailure = false;
                 
                 // Determine Value and Status based on payload key type
-                if (def.key.startsWith('sys_')) {
+                if (def.key === 'sys_email') {
+                    if (r.payloads.username) {
+                        const res = r.results?.username;
+                        if (res && !res.success) { isError = true; errorMsg = res.message; }
+                        cellVal = String(r.payloads.username);
+                    }
+                }
+                else if (def.key.startsWith('sys_')) {
                     const field = def.key.replace('sys_', '');
                     if (r.payloads.main && (field in r.payloads.main || (field === 'bankReg' && r.payloads.main.bankAccount) || (field === 'bankAcc' && r.payloads.main.bankAccount))) {
                         if (!mainRes.success) { 
@@ -9072,6 +9917,19 @@ const App: React.FC = () => {
                             if (sub === 'code') cellVal = d.salaryCode || "";
                             if (sub === 'from') cellVal = d.from;
                         }
+                    }
+                }
+                else if (def.key.startsWith('salalloc_')) {
+                    if (r.payloads.salaryAllocation) {
+                        const res = r.results?.salaryAllocation;
+                        if (res && !res.success) { isError = true; errorMsg = res.message; }
+
+                        const alloc = r.payloads.salaryAllocation;
+                        const sub = def.key.split('_')[1];
+                        if (sub === 'type') cellVal = mapCostAllocationToLabel(alloc.costAllocation);
+                        if (sub === 'resetday' && alloc.dayOfMonth !== undefined) cellVal = String(alloc.dayOfMonth);
+                        if (sub === 'bizdays' && alloc.businessDays) cellVal = alloc.businessDays.join(', ');
+                        if (sub === 'bizdept' && alloc.businessDaysDepartment) cellVal = alloc.businessDaysDepartment;
                     }
                 }
                 else if (def.key.startsWith('rate_')) {
@@ -9390,6 +10248,7 @@ const App: React.FC = () => {
                 if (str === "Assign Supervisor") return "03_Supervisor_1";
                 if (str === "Contract Rule") return "04_Contract";
                 if (str.startsWith("Fixed Salary")) return "05_FixedSalary";
+                if (SALARY_ALLOC_ALL_LABELS_LOWER.includes(str.toLowerCase())) return "05b_SalaryAllocation";
                 if (str.startsWith("Skill - ")) return "06_Skills_" + str;
                 if (str.startsWith("Department - ")) return "07_Departments_" + str;
                 if (str.startsWith("Group ")) {
@@ -9408,6 +10267,10 @@ const App: React.FC = () => {
                 const parts = ["Fixed Salary - Period", "Fixed Salary - Expected working hours", "Fixed Salary - Amount", "Fixed Salary - Salary Code", "Fixed Salary - valid from"];
                 return parts.indexOf(aClean) - parts.indexOf(bClean);
             }
+            if (aGroup === "05b_SalaryAllocation") {
+                const parts = [SALARY_ALLOC_TYPE_LABEL, SALARY_ALLOC_RESET_DAY_LABEL, SALARY_ALLOC_BUSINESS_DAYS_LABEL, SALARY_ALLOC_BUSINESS_DAYS_DEPT_LABEL];
+                return parts.indexOf(aClean) - parts.indexOf(bClean);
+            }
             if (aGroup.startsWith("08_Group_")) {
                 const gName = aGroup.replace("08_Group_", "");
                 const parts = [`Group Rate - ${gName}`, `Group Wage Type - ${gName}`, `Group Valid From - ${gName}`, `Group Salary Code - ${gName}`];
@@ -9421,7 +10284,7 @@ const App: React.FC = () => {
     const dateColumns = useMemo(() => {
         const cols = new Set<string>();
         if (!definitions || !getUpdateColumns.length) return cols;
-        const customFieldMap = new Map<string, FieldDefinition>(definitions.customFields.map(f => [f.description.toLowerCase(), f] as [string, FieldDefinition]));
+        const customFieldMap = new Map<string, FieldDefinition>(definitions.customFields.map(f => [cleanCellString(f.description).toLowerCase(), f] as [string, FieldDefinition]));
         
         getUpdateColumns.forEach(col => {
             const headerName = col.replace("UPDATE - ", "").trim().toLowerCase();
@@ -9482,12 +10345,12 @@ const App: React.FC = () => {
                         const gName = parts.slice(1).join(" - ").trim();
                         if (!definitions.employeeGroups.some(g => g.name.trim().toLowerCase() === gName)) isMissingInPortal = true;
                     }
-                } else if (!name.startsWith("fixed salary") && !name.startsWith("group rate - ") && !name.startsWith("group wage type - ") && !name.startsWith("group valid from - ") && !name.startsWith("group salary code - ") && !["employee group list (assign default rate)", "employee group list - valid from", "salary identifier (payroll id)", "email", "birth date", "gender", "tax id", "street 1", "street 2", "zip", "city", "country code", "mobile", "start/hired date", "job title", "jobtitle", "employee type", "system bank reg", "system bank account nr", "contract rule", "assign supervisor", "is supervisor", "is supervisor (x)"].includes(name)) {
+                } else if (!name.startsWith("fixed salary") && !SALARY_ALLOC_ALL_LABELS_LOWER.includes(name) && !name.startsWith("group rate - ") && !name.startsWith("group wage type - ") && !name.startsWith("group valid from - ") && !name.startsWith("group salary code - ") && !["employee group list (assign default rate)", "employee group list - valid from", "salary identifier (payroll id)", "email", "birth date", "gender", "tax id", "street 1", "street 2", "zip", "city", "country code", "mobile", "start/hired date", "job title", "jobtitle", "employee type", "system bank reg", "system bank account nr", "contract rule", "assign supervisor", "is supervisor", "is supervisor (x)"].includes(name)) {
                     if (!definitions.customFields.some(f => f.description.trim().toLowerCase() === name)) isMissingInPortal = true;
                 }
             }
 
-            if (name.startsWith("fixed salary")) {
+            if (name.startsWith("fixed salary") || SALARY_ALLOC_ALL_LABELS_LOWER.includes(name)) {
                 bgColor = "bg-[#D9DAF0]";
             } else if (name.startsWith("department - ")) {
                 bgColor = allDepts.indexOf(name.replace("department - ", "").trim()) % 2 === 0 ? "bg-[#d0def0]" : "bg-[#DEEDF2]";
@@ -9535,9 +10398,13 @@ const App: React.FC = () => {
                    if (!map[empId]) map[empId] = {};
                    const colKeys = err.fullKey === 'FIXED_SALARY_MISSING' 
                         ? ['UPDATE - Fixed Salary - Period', 'UPDATE - Fixed Salary - Expected working hours', 'UPDATE - Fixed Salary - Amount'] 
-                        : err.fullKey.startsWith('GROUP_MISSING_') 
-                            ? [`UPDATE - Group Rate - ${err.fullKey.replace('GROUP_MISSING_', '')}`, `UPDATE - Group Wage Type - ${err.fullKey.replace('GROUP_MISSING_', '')}`]
-                            : [err.fullKey];
+                        : err.fullKey === 'SALARY_ALLOCATION_TYPE_MISSING'
+                            ? [SALARY_ALLOC_TYPE_KEY]
+                            : err.fullKey === 'SALARY_ALLOCATION_BUSINESS_DAYS_MISSING'
+                                ? [SALARY_ALLOC_BUSINESS_DAYS_KEY, SALARY_ALLOC_BUSINESS_DAYS_DEPT_KEY]
+                                : err.fullKey.startsWith('GROUP_MISSING_') 
+                                ? [`UPDATE - Group Rate - ${err.fullKey.replace('GROUP_MISSING_', '')}`, `UPDATE - Group Wage Type - ${err.fullKey.replace('GROUP_MISSING_', '')}`]
+                                : [err.fullKey];
                    
                    colKeys.forEach(k => {
                        map[empId][k] = err.allowed.join(' or ');
@@ -9627,15 +10494,15 @@ const App: React.FC = () => {
         const newFileJson = JSON.parse(JSON.stringify(rawFileJson));
         const rowIndex = newFileJson.findIndex((r: any) => parseInt(r["Planday Employee ID"]) === employeeId);
         if (rowIndex > -1) {
-            let valToSet = newValue;
+            let valToSet = cleanCellString(newValue);
             const lowerKey = colKey.trim().toLowerCase();
-            if (lowerKey === 'update - mobile' && newValue.toUpperCase() !== 'REMOVE' && newValue.toUpperCase() !== 'DELETE') {
-                valToSet = newValue.replace(/\s+/g, '');
+            if (lowerKey === 'update - mobile' && valToSet.toUpperCase() !== 'REMOVE' && valToSet.toUpperCase() !== 'DELETE') {
+                valToSet = valToSet.replace(/\s+/g, '');
             } else if (lowerKey.startsWith('update - department - ')) {
-                const lowerVal = newValue.trim().toLowerCase();
+                const lowerVal = valToSet.toLowerCase();
                 if (lowerVal === 'x' || lowerVal === 'xx') {
                     valToSet = lowerVal;
-                } else if (newValue.trim().toUpperCase() === 'REMOVE') {
+                } else if (valToSet.toUpperCase() === 'REMOVE') {
                     valToSet = 'REMOVE';
                 }
             }
@@ -9722,7 +10589,7 @@ const App: React.FC = () => {
         if (fieldKey === "ALL_HR_FIELDS") {
             const targets = generateTargetFields(definitions);
             targets.forEach(t => {
-                if (['ALL_DEPARTMENTS', 'ALL_DEPARTMENTS_ADD_REMOVE', 'ALL_EMPLOYEE_GROUPS', 'ALL_EMPLOYEE_GROUPS_RATES', 'ALL_EMPLOYEE_GROUPS_RATES_VALID_FROM', 'ALL_WAGE_SALARY_VALID_FROM'].includes(t.key)) return;
+                if (['ALL_SKILLS', 'ALL_DEPARTMENTS', 'ALL_DEPARTMENTS_ADD_REMOVE', 'PRIMARY_DEPARTMENT', 'ALL_EMPLOYEE_GROUPS', 'ALL_EMPLOYEE_GROUPS_RATES', 'ALL_EMPLOYEE_GROUPS_RATES_VALID_FROM', 'ALL_WAGE_SALARY_VALID_FROM'].includes(t.key)) return;
                 
                 if (!t.key.startsWith("UPDATE - Skill - ") &&
                     !t.key.startsWith("UPDATE - Department - ") &&
@@ -9730,7 +10597,8 @@ const App: React.FC = () => {
                     !t.key.startsWith("UPDATE - Group Wage Type - ") &&
                     !t.key.startsWith("UPDATE - Group Valid From - ") &&
                     !t.key.startsWith("UPDATE - Group Salary Code - ") &&
-                    !t.key.startsWith("UPDATE - Fixed Salary - ")) {
+                    !t.key.startsWith("UPDATE - Fixed Salary - ") &&
+                    !SALARY_ALLOC_ALL_KEYS.includes(t.key)) {
                     fieldsToAdd.push(t.key);
                 }
             });
@@ -9872,7 +10740,7 @@ const App: React.FC = () => {
         const updateColsSet = new Set(getUpdateColumns);
         // Exclude pseudo-mapper keys from the editor dropdown
         const allTargets = generateTargetFields(definitions).filter(f => 
-            !['ALL_DEPARTMENTS', 'ALL_DEPARTMENTS_ADD_REMOVE', 'ALL_EMPLOYEE_GROUPS', 'ALL_EMPLOYEE_GROUPS_RATES', 'ALL_EMPLOYEE_GROUPS_RATES_VALID_FROM', 'ALL_WAGE_SALARY_VALID_FROM'].includes(f.key)
+            !['ALL_SKILLS', 'ALL_DEPARTMENTS', 'ALL_DEPARTMENTS_ADD_REMOVE', 'PRIMARY_DEPARTMENT', 'ALL_EMPLOYEE_GROUPS', 'ALL_EMPLOYEE_GROUPS_RATES', 'ALL_EMPLOYEE_GROUPS_RATES_VALID_FROM', 'ALL_WAGE_SALARY_VALID_FROM'].includes(f.key)
         );
         const availableTargets = allTargets.filter(f => !updateColsSet.has(f.key));
 
@@ -9883,7 +10751,8 @@ const App: React.FC = () => {
             !t.key.startsWith("UPDATE - Group Wage Type - ") &&
             !t.key.startsWith("UPDATE - Group Valid From - ") &&
             !t.key.startsWith("UPDATE - Group Salary Code - ") &&
-            !t.key.startsWith("UPDATE - Fixed Salary - ")
+            !t.key.startsWith("UPDATE - Fixed Salary - ") &&
+            !SALARY_ALLOC_ALL_KEYS.includes(t.key)
         );
         const hasDepartments = availableTargets.some(t => t.key.startsWith("UPDATE - Department - "));
         const hasGroups = availableTargets.some(t => 
@@ -9995,9 +10864,10 @@ const App: React.FC = () => {
                     });
                     newFileJson[rowIndex] = updatedRow;
                 } else {
-                    const finalVal = (bulkEditField.trim().toLowerCase() === 'update - mobile' && bulkEditValue.toUpperCase() !== 'REMOVE' && bulkEditValue.toUpperCase() !== 'DELETE')
-                        ? bulkEditValue.replace(/\s+/g, '')
-                        : bulkEditValue;
+                    const cleanedBulkVal = cleanCellString(bulkEditValue);
+                    const finalVal = (bulkEditField.trim().toLowerCase() === 'update - mobile' && cleanedBulkVal.toUpperCase() !== 'REMOVE' && cleanedBulkVal.toUpperCase() !== 'DELETE')
+                        ? cleanedBulkVal.replace(/\s+/g, '')
+                        : cleanedBulkVal;
                     if (newFileJson[rowIndex][bulkEditField] !== finalVal) {
                         newFileJson[rowIndex] = { ...row, [bulkEditField]: finalVal };
                         hasChanges = true;
@@ -10197,7 +11067,7 @@ const App: React.FC = () => {
                                             <Checkbox label="System HR Fields (Email, Address, Etc.)" checked={selectedSections.system} onChange={c => setSelectedSections(p => ({...p, system: c}))} />
                                             <Checkbox label="Departments" checked={selectedSections.departments} onChange={c => setSelectedSections(p => ({...p, departments: c}))} />
                                             <Checkbox label="Custom Fields" checked={selectedSections.custom} onChange={c => setSelectedSections(p => ({...p, custom: c}))} />
-                                            <Checkbox label="Wages" checked={selectedSections.wages} onChange={c => setSelectedSections(p => ({...p, wages: c}))} />
+                                            <Checkbox label="Employee Groups (and wages)" checked={selectedSections.wages} onChange={c => setSelectedSections(p => ({...p, wages: c}))} />
                                             <Checkbox label="Salaries" checked={selectedSections.salary} onChange={c => setSelectedSections(p => ({...p, salary: c}))} />
                                             <Checkbox label="Contract Rules" checked={selectedSections.contract} onChange={c => setSelectedSections(p => ({...p, contract: c}))} />
                                             <Checkbox label="Supervisors" checked={selectedSections.supervisor} onChange={c => setSelectedSections(p => ({...p, supervisor: c}))} />
@@ -10304,13 +11174,25 @@ const App: React.FC = () => {
                             setSelectedWages={setSelectedWages}
                             selectedSkills={selectedSkills}
                             setSelectedSkills={setSelectedSkills}
+                            singleColumnDepartments={singleColumnDepartments}
+                            setSingleColumnDepartments={setSingleColumnDepartments}
+                            singleColumnWages={singleColumnWages}
+                            setSingleColumnWages={setSingleColumnWages}
+                            singleColumnSkills={singleColumnSkills}
+                            setSingleColumnSkills={setSingleColumnSkills}
                             showSystem={selectedSections.system}
                             showCustom={selectedSections.custom}
                             showDepartments={selectedSections.departments}
                             showWages={selectedSections.wages}
                             showSkills={selectedSections.skills}
+                            showSalary={selectedSections.salary}
+                            includeFixedSalary={includeFixedSalary}
+                            setIncludeFixedSalary={setIncludeFixedSalary}
+                            includeSalaryAllocation={includeSalaryAllocation}
+                            setIncludeSalaryAllocation={setIncludeSalaryAllocation}
+                            populateData={populateData}
                             onNext={async () => {
-                                if (selectedSections.wages) {
+                                if (selectedSections.wages && !singleColumnWages) {
                                     setCurrentStep('configure_wages');
                                 } else {
                                     setCurrentStep('generate_template');
@@ -10445,7 +11327,7 @@ const App: React.FC = () => {
                                     <div className="flex justify-start">
                                         <button 
                                             onClick={() => setCurrentStep(
-                                                selectedSections.wages ? 'configure_wages' : (definitions ? 'select_fields' : 'configure')
+                                                (selectedSections.wages && !singleColumnWages) ? 'configure_wages' : (definitions ? 'select_fields' : 'configure')
                                             )} 
                                             className="text-gray-700 bg-white border border-gray-300 hover:bg-gray-50 font-medium rounded-lg text-sm px-5 py-2.5 text-center inline-flex items-center"
                                         >
@@ -10520,7 +11402,7 @@ const App: React.FC = () => {
 
                     {currentStep === 'identity_method' && (
                         <IdentitySelector isLoading={isLoading} 
-                            headers={getNonEmptyHeaders(unmappedJson)}
+                            headers={getAllNonEmptyHeaders(unmappedJson)}
                             employees={allEmployees}
                             onNext={handleIdentityMethodSelection}
                             skippedHiddenRowsCount={skippedHiddenRowsCount}
@@ -10555,13 +11437,21 @@ const App: React.FC = () => {
                         />
                     )}
 
-                    {currentStep === 'map_fields' && definitions && (
+                    {currentStep === 'map_fields' && definitions && (() => {
+                        const updateMode = hasAnyUpdateColumns(unmappedJson, originalFileHeaders);
+                        const mappingHeaders = getFieldMappingHeaders(unmappedJson, originalFileHeaders);
+                        const excludedCount = updateMode
+                            ? getAllNonEmptyHeaders(unmappedJson).filter(h => !isUpdateColumnHeader(h)).length
+                            : 0;
+                        return (
                         <FieldMapper isLoading={isLoading} 
-                            fileHeaders={getNonEmptyHeaders(unmappedJson)}
+                            fileHeaders={mappingHeaders}
+                            hasUpdateColumnsMode={updateMode}
+                            excludedNonUpdateCount={excludedCount}
                             availableTargets={generateTargetFields(definitions)}
                             onComplete={handleFieldMappingComplete}
                             onCancel={() => {
-                                const hasId = getNonEmptyHeaders(unmappedJson).includes("Planday Employee ID");
+                                const hasId = getAllNonEmptyHeaders(unmappedJson).includes("Planday Employee ID");
                                 if (!hasId) {
                                     const newInitialResult = new Map<number, number|null>();
                                     employeeMapping.forEach((val, key) => newInitialResult.set(key, val));
@@ -10582,7 +11472,8 @@ const App: React.FC = () => {
                             usedIdentityColumns={selectedIdentityColumns}
                             skippedHiddenRowsCount={skippedHiddenRowsCount}
                         />
-                    )}
+                        );
+                    })()}
 
                     {currentStep === 'wage_type_selection' && (
                         <WageTypeSelection isLoading={isLoading} 
@@ -11289,7 +12180,7 @@ const App: React.FC = () => {
                                         <AlertIcon className="w-5 h-5 flex-shrink-0"/> Please keep this tab open and active. Do not let your computer sleep.
                                     </div>
                                     <p className="text-center text-sm text-gray-500 mt-4 font-mono">
-                                        {loadingText.includes("Resolving") ? loadingText : "Sending data to Planday..."}
+                                        {loadingText || "Sending data to Planday..."}
                                     </p>
                                     
                                     <div className="mt-8">
@@ -11763,6 +12654,73 @@ const AuthForm: React.FC<{ onSuccess: (c: PlandayApiCredentials) => void }> = ({
     );
 };
 
+const InfoNoteTooltip: React.FC<{
+    title: string;
+    content: React.ReactNode;
+}> = ({ title, content }) => {
+    const [open, setOpen] = useState(false);
+    const [coords, setCoords] = useState<{ top: number; left: number; placeBelow: boolean }>({ top: 0, left: 0, placeBelow: false });
+    const triggerRef = useRef<HTMLButtonElement>(null);
+
+    const updatePosition = useCallback(() => {
+        if (!triggerRef.current) return;
+        const rect = triggerRef.current.getBoundingClientRect();
+        const tooltipWidth = 340;
+        const viewportWidth = window.innerWidth;
+        const left = Math.max(12, Math.min(rect.left + rect.width / 2 - tooltipWidth / 2, viewportWidth - tooltipWidth - 12));
+        const placeBelow = rect.top < 240;
+        const top = placeBelow ? rect.bottom + 8 : rect.top - 8;
+        setCoords({ top, left, placeBelow });
+    }, []);
+
+    useEffect(() => {
+        if (!open) return;
+        updatePosition();
+        const handleScrollOrResize = () => updatePosition();
+        window.addEventListener('scroll', handleScrollOrResize, true);
+        window.addEventListener('resize', handleScrollOrResize);
+        return () => {
+            window.removeEventListener('scroll', handleScrollOrResize, true);
+            window.removeEventListener('resize', handleScrollOrResize);
+        };
+    }, [open, updatePosition]);
+
+    return (
+        <span className="inline-flex items-center">
+            <button
+                ref={triggerRef}
+                type="button"
+                aria-label={title}
+                onMouseEnter={() => { updatePosition(); setOpen(true); }}
+                onMouseLeave={() => setOpen(false)}
+                onFocus={() => { updatePosition(); setOpen(true); }}
+                onBlur={() => setOpen(false)}
+                onClick={(e) => { e.preventDefault(); e.stopPropagation(); updatePosition(); setOpen(v => !v); }}
+                className="inline-flex items-center justify-center w-5 h-5 rounded-full text-blue-600 bg-blue-50 hover:bg-blue-100 border border-blue-200 transition-colors cursor-help focus:outline-none focus:ring-2 focus:ring-blue-400"
+            >
+                <InfoIcon className="w-3.5 h-3.5" />
+            </button>
+            {open && typeof document !== 'undefined' && createPortal(
+                <div
+                    style={{
+                        position: 'fixed',
+                        top: coords.top,
+                        left: coords.left,
+                        width: 340,
+                        transform: coords.placeBelow ? 'none' : 'translateY(-100%)',
+                        zIndex: 9999
+                    }}
+                    className="bg-gray-900 text-white text-xs rounded-lg p-3.5 shadow-2xl border border-gray-700 pointer-events-none leading-relaxed"
+                >
+                    <div className="font-bold text-blue-300 mb-1.5">{title}</div>
+                    <div className="space-y-1.5 text-gray-100">{content}</div>
+                </div>,
+                document.body
+            )}
+        </span>
+    );
+};
+
 interface FieldSelectorProps {
     defs: DefinitionCollection;
     selectedSystem: Set<string>;
@@ -11775,11 +12733,23 @@ interface FieldSelectorProps {
     setSelectedWages: React.Dispatch<React.SetStateAction<Set<number>>>;
     selectedSkills: Set<number>;
     setSelectedSkills: React.Dispatch<React.SetStateAction<Set<number>>>;
+    singleColumnDepartments: boolean;
+    setSingleColumnDepartments: React.Dispatch<React.SetStateAction<boolean>>;
+    singleColumnWages: boolean;
+    setSingleColumnWages: React.Dispatch<React.SetStateAction<boolean>>;
+    singleColumnSkills: boolean;
+    setSingleColumnSkills: React.Dispatch<React.SetStateAction<boolean>>;
     showSystem: boolean;
     showCustom: boolean;
     showDepartments: boolean;
     showWages: boolean;
     showSkills: boolean;
+    showSalary: boolean;
+    includeFixedSalary: boolean;
+    setIncludeFixedSalary: React.Dispatch<React.SetStateAction<boolean>>;
+    includeSalaryAllocation: boolean;
+    setIncludeSalaryAllocation: React.Dispatch<React.SetStateAction<boolean>>;
+    populateData: boolean;
     onNext: () => void;
     onBack: () => void;
 }
@@ -11803,7 +12773,39 @@ const systemFieldsData = [
     { key: 'salaryIdentifier', label: 'Salary Identifier' }
 ];
 
-const FieldSelector: React.FC<FieldSelectorProps> = ({ defs, selectedSystem, setSelectedSystem, selectedCustom, setSelectedCustom, selectedDepartments, setSelectedDepartments, selectedWages, setSelectedWages, selectedSkills, setSelectedSkills, showSystem, showCustom, showDepartments, showWages, showSkills, onNext, onBack }) => {
+const FieldSelector: React.FC<FieldSelectorProps> = ({
+    defs,
+    selectedSystem,
+    setSelectedSystem,
+    selectedCustom,
+    setSelectedCustom,
+    selectedDepartments,
+    setSelectedDepartments,
+    selectedWages,
+    setSelectedWages,
+    selectedSkills,
+    setSelectedSkills,
+    singleColumnDepartments,
+    setSingleColumnDepartments,
+    singleColumnWages,
+    setSingleColumnWages,
+    singleColumnSkills,
+    setSingleColumnSkills,
+    showSystem,
+    showCustom,
+    showDepartments,
+    showWages,
+    showSkills,
+    showSalary,
+    includeFixedSalary,
+    setIncludeFixedSalary,
+    includeSalaryAllocation,
+    setIncludeSalaryAllocation,
+    populateData,
+    onNext,
+    onBack
+}) => {
+    const colPrefix = populateData ? 'UPDATE - ' : '';
     const [systemSearch, setSystemSearch] = useState('');
     const [customSearch, setCustomSearch] = useState('');
     const [departmentSearch, setDepartmentSearch] = useState('');
@@ -11856,9 +12858,9 @@ const FieldSelector: React.FC<FieldSelectorProps> = ({ defs, selectedSystem, set
     return (
         <div className="bg-white p-8 rounded-xl shadow-lg border border-gray-100 max-w-4xl mx-auto">
             <h2 className="text-2xl font-bold mb-2">Select Fields to Update</h2>
-            <p className="text-gray-500 mb-6">Choose the specific HR and Custom fields you want to include in the update template.</p>
+            <p className="text-gray-500 mb-6">Choose the specific fields you want to include in the update template.</p>
             
-            <div className="space-y-8 max-h-[50vh] overflow-y-auto pr-4">
+            <div className="space-y-8 max-h-[55vh] overflow-y-auto pr-4">
                 {showSystem && (
                     <div>
                         <div className="flex items-center justify-between mb-3 pb-2 border-b border-gray-200">
@@ -11921,97 +12923,334 @@ const FieldSelector: React.FC<FieldSelectorProps> = ({ defs, selectedSystem, set
 
                 {showSkills && (
                     <div>
-                        <div className="flex items-center justify-between mb-3 pb-2 border-b border-gray-200">
+                        <div className="flex flex-wrap items-center justify-between gap-2 mb-3 pb-2 border-b border-gray-200">
                             <div className="flex items-center gap-4">
                                 <h3 className="font-semibold text-lg text-gray-800">
-                                    Skills <span className="text-sm font-normal text-gray-500">({selectedSkills.size}/{defs.skills.length})</span>
+                                    Skills{' '}
+                                    <span className="text-sm font-normal text-gray-500">
+                                        {singleColumnSkills ? '(Single column)' : `(${selectedSkills.size}/${defs.skills.length})`}
+                                    </span>
                                 </h3>
-                                <input 
-                                    type="text" 
-                                    placeholder="Search Skills..." 
-                                    className="text-sm border border-gray-300 rounded focus:ring-blue-500 focus:border-blue-500 px-2 py-1 placeholder-gray-400"
-                                    value={skillSearch}
-                                    onChange={e => setSkillSearch(e.target.value)}
-                                />
+                                {!singleColumnSkills && (
+                                    <input 
+                                        type="text" 
+                                        placeholder="Search Skills..." 
+                                        className="text-sm border border-gray-300 rounded focus:ring-blue-500 focus:border-blue-500 px-2 py-1 placeholder-gray-400"
+                                        value={skillSearch}
+                                        onChange={e => setSkillSearch(e.target.value)}
+                                    />
+                                )}
                             </div>
-                            <div className="flex gap-3 text-sm">
-                                <button onClick={() => setSelectedSkills(new Set(defs.skills.map(s => s.id)))} className="text-blue-600 hover:text-blue-800">Select All</button>
-                                <button onClick={() => setSelectedSkills(new Set())} className="text-gray-500 hover:text-gray-700">Clear All</button>
-                            </div>
+                            {!singleColumnSkills && (
+                                <div className="flex gap-3 text-sm">
+                                    <button onClick={() => setSelectedSkills(new Set(defs.skills.map(s => s.id)))} className="text-blue-600 hover:text-blue-800">Select All</button>
+                                    <button onClick={() => setSelectedSkills(new Set())} className="text-gray-500 hover:text-gray-700">Clear All</button>
+                                </div>
+                            )}
                         </div>
-                        {defs.skills.length === 0 ? <p className="text-gray-400 italic">No Skills match search.</p> : (
-                            <div className="grid md:grid-cols-2 lg:grid-cols-3 gap-3">
-                                {defs.skills.map(s => {
-                                    if (skillSearch && !s.name.toLowerCase().includes(skillSearch.toLowerCase())) return null;
-                                    return (
-                                        <Checkbox key={s.id} label={s.name} checked={selectedSkills.has(s.id)} onChange={c => toggleSkillField(s.id, c)} />
-                                    );
-                                })}
+
+                        <div className={`mb-3 p-3 rounded-lg border transition-colors ${singleColumnSkills ? 'bg-blue-50 border-blue-200' : 'bg-gray-50 border-gray-200'}`}>
+                            <div className="flex items-center justify-between gap-2 flex-wrap">
+                                <div className="flex items-center gap-2.5">
+                                    <label className="flex items-center gap-2.5 cursor-pointer select-none">
+                                        <input
+                                            type="checkbox"
+                                            className="w-4 h-4 text-blue-600 rounded focus:ring-blue-500 bg-white border-gray-300"
+                                            checked={singleColumnSkills}
+                                            onChange={e => setSingleColumnSkills(e.target.checked)}
+                                        />
+                                        <span className="text-sm font-semibold text-gray-800">Single column design</span>
+                                    </label>
+                                    <InfoNoteTooltip
+                                        title="Single column design — Skills"
+                                        content={
+                                            <>
+                                                <p>Creates <strong>1 column</strong> instead of a separate column for each skill:</p>
+                                                <p className="font-mono text-[11px] bg-gray-800 px-2 py-1 rounded text-blue-200">{colPrefix}Skills (split by comma or semicolon)</p>
+                                                <p>List one or more skill names separated by a comma (<code>,</code>) or semicolon (<code>;</code>), e.g. <em>First Aid, Barista</em>. Append <code>(REMOVE)</code> after a skill name to unassign it.</p>
+                                                <p>During upload, this auto-maps to <strong>✨ Skills (split by comma or semicolon)</strong>. Full instructions and available skill names are included in the template&apos;s Instructions sheet.</p>
+                                            </>
+                                        }
+                                    />
+                                </div>
+                                <span className="text-xs text-gray-500">Creates 1 combined column instead of {defs.skills.length} individual columns</span>
                             </div>
+                            {singleColumnSkills && (
+                                <div className="mt-2.5 pt-2.5 border-t border-blue-200 text-xs text-blue-900 space-y-1">
+                                    <p>
+                                        <strong>Column created:</strong> <span className="font-mono bg-white px-1.5 py-0.5 rounded border border-blue-200">{colPrefix}Skills (split by comma or semicolon)</span>
+                                    </p>
+                                    <p>
+                                        Enter multiple skills separated by a comma (<code>,</code>) or semicolon (<code>;</code>). Full instructions and the list of valid skill names will be added to the <strong>Instructions</strong> sheet.
+                                    </p>
+                                </div>
+                            )}
+                        </div>
+
+                        {!singleColumnSkills && (
+                            defs.skills.length === 0 ? <p className="text-gray-400 italic">No Skills match search.</p> : (
+                                <div className="grid md:grid-cols-2 lg:grid-cols-3 gap-3">
+                                    {defs.skills.map(s => {
+                                        if (skillSearch && !s.name.toLowerCase().includes(skillSearch.toLowerCase())) return null;
+                                        return (
+                                            <Checkbox key={s.id} label={s.name} checked={selectedSkills.has(s.id)} onChange={c => toggleSkillField(s.id, c)} />
+                                        );
+                                    })}
+                                </div>
+                            )
                         )}
                     </div>
                 )}
 
                 {showDepartments && (
                     <div>
-                        <div className="flex items-center justify-between mb-3 pb-2 border-b border-gray-200">
+                        <div className="flex flex-wrap items-center justify-between gap-2 mb-3 pb-2 border-b border-gray-200">
                             <div className="flex items-center gap-4">
                                 <h3 className="font-semibold text-lg text-gray-800">
-                                    Departments <span className="text-sm font-normal text-gray-500">({selectedDepartments.size}/{defs.departments.length})</span>
+                                    Departments{' '}
+                                    <span className="text-sm font-normal text-gray-500">
+                                        {singleColumnDepartments ? '(Single column — 2 columns)' : `(${selectedDepartments.size}/${defs.departments.length})`}
+                                    </span>
                                 </h3>
-                                <input 
-                                    type="text" 
-                                    placeholder="Search Departments..." 
-                                    className="text-sm border border-gray-300 rounded focus:ring-blue-500 focus:border-blue-500 px-2 py-1 placeholder-gray-400"
-                                    value={departmentSearch}
-                                    onChange={e => setDepartmentSearch(e.target.value)}
-                                />
+                                {!singleColumnDepartments && (
+                                    <input 
+                                        type="text" 
+                                        placeholder="Search Departments..." 
+                                        className="text-sm border border-gray-300 rounded focus:ring-blue-500 focus:border-blue-500 px-2 py-1 placeholder-gray-400"
+                                        value={departmentSearch}
+                                        onChange={e => setDepartmentSearch(e.target.value)}
+                                    />
+                                )}
                             </div>
-                            <div className="flex gap-3 text-sm">
-                                <button onClick={() => setSelectedDepartments(new Set(defs.departments.map(d => d.id)))} className="text-blue-600 hover:text-blue-800">Select All</button>
-                                <button onClick={() => setSelectedDepartments(new Set())} className="text-gray-500 hover:text-gray-700">Clear All</button>
-                            </div>
+                            {!singleColumnDepartments && (
+                                <div className="flex gap-3 text-sm">
+                                    <button onClick={() => setSelectedDepartments(new Set(defs.departments.map(d => d.id)))} className="text-blue-600 hover:text-blue-800">Select All</button>
+                                    <button onClick={() => setSelectedDepartments(new Set())} className="text-gray-500 hover:text-gray-700">Clear All</button>
+                                </div>
+                            )}
                         </div>
-                        {filteredDepartments.length === 0 ? <p className="text-gray-400 italic">No departments match search.</p> : (
-                            <div className="grid md:grid-cols-2 lg:grid-cols-3 gap-3">
-                                {filteredDepartments.map(d => (
-                                    <Checkbox key={d.id} label={d.name} checked={selectedDepartments.has(d.id)} onChange={c => toggleDepartmentField(d.id, c)} />
-                                ))}
+
+                        <div className={`mb-3 p-3 rounded-lg border transition-colors ${singleColumnDepartments ? 'bg-blue-50 border-blue-200' : 'bg-gray-50 border-gray-200'}`}>
+                            <div className="flex items-center justify-between gap-2 flex-wrap">
+                                <div className="flex items-center gap-2.5">
+                                    <label className="flex items-center gap-2.5 cursor-pointer select-none">
+                                        <input
+                                            type="checkbox"
+                                            className="w-4 h-4 text-blue-600 rounded focus:ring-blue-500 bg-white border-gray-300"
+                                            checked={singleColumnDepartments}
+                                            onChange={e => setSingleColumnDepartments(e.target.checked)}
+                                        />
+                                        <span className="text-sm font-semibold text-gray-800">Single column design</span>
+                                    </label>
+                                    <InfoNoteTooltip
+                                        title="Single column design — Departments"
+                                        content={
+                                            <>
+                                                <p>Creates <strong>2 compact columns</strong> instead of a separate column for each department:</p>
+                                                <ul className="list-disc pl-4 space-y-1 text-[11px]">
+                                                    <li><span className="font-mono text-blue-200">{colPrefix}All Departments (split by comma/semicolon)</span> — department names separated by <code>,</code> or <code>;</code>, e.g. <em>Kitchen, Bar</em>.</li>
+                                                    <li><span className="font-mono text-blue-200">{colPrefix}Primary Department</span> — single department name automatically set as Primary (<code>xx</code>) in the review table.</li>
+                                                </ul>
+                                                <p>During upload, these auto-map to <strong>✨ All Departments (split by comma/semicolon)</strong> and <strong>✨ Primary Department</strong>. Full instructions and valid department names are included in the Instructions sheet.</p>
+                                            </>
+                                        }
+                                    />
+                                </div>
+                                <span className="text-xs text-gray-500">Creates 2 compact columns instead of {defs.departments.length} individual columns</span>
                             </div>
+                            {singleColumnDepartments && (
+                                <div className="mt-2.5 pt-2.5 border-t border-blue-200 text-xs text-blue-900 space-y-1">
+                                    <p><strong>2 columns created:</strong></p>
+                                    <ul className="list-disc pl-5 space-y-0.5">
+                                        <li><span className="font-mono bg-white px-1.5 py-0.5 rounded border border-blue-200">{colPrefix}All Departments (split by comma/semicolon)</span></li>
+                                        <li><span className="font-mono bg-white px-1.5 py-0.5 rounded border border-blue-200">{colPrefix}Primary Department</span></li>
+                                    </ul>
+                                    <p className="pt-0.5">
+                                        Enter multiple departments separated by a comma (<code>,</code>) or semicolon (<code>;</code>), and specify the employee&apos;s Primary Department to automatically mark it as <code>xx</code> in the review table. Full instructions and valid department names will be added to the <strong>Instructions</strong> sheet.
+                                    </p>
+                                </div>
+                            )}
+                        </div>
+
+                        {!singleColumnDepartments && (
+                            filteredDepartments.length === 0 ? <p className="text-gray-400 italic">No departments match search.</p> : (
+                                <div className="grid md:grid-cols-2 lg:grid-cols-3 gap-3">
+                                    {filteredDepartments.map(d => (
+                                        <Checkbox key={d.id} label={d.name} checked={selectedDepartments.has(d.id)} onChange={c => toggleDepartmentField(d.id, c)} />
+                                    ))}
+                                </div>
+                            )
                         )}
                     </div>
                 )}
                 
                 {showWages && (
                     <div>
-                        <div className="flex items-center justify-between mb-3 pb-2 border-b border-gray-200">
+                        <div className="flex flex-wrap items-center justify-between gap-2 mb-3 pb-2 border-b border-gray-200">
                             <div className="flex items-center gap-4">
                                 <h3 className="font-semibold text-lg text-gray-800">
-                                    Employee groups and Wages <span className="text-sm font-normal text-gray-500">({selectedWages.size}/{defs.employeeGroups.length})</span>
+                                    Employee Groups (and wages){' '}
+                                    <span className="text-sm font-normal text-gray-500">
+                                        {singleColumnWages ? '(Single column — 3 columns)' : `(${selectedWages.size}/${defs.employeeGroups.length})`}
+                                    </span>
                                 </h3>
-                                <input 
-                                    type="text" 
-                                    placeholder="Search Groups..." 
-                                    className="text-sm border border-gray-300 rounded focus:ring-blue-500 focus:border-blue-500 px-2 py-1 placeholder-gray-400"
-                                    value={wageSearch}
-                                    onChange={e => setWageSearch(e.target.value)}
-                                />
+                                {!singleColumnWages && (
+                                    <input 
+                                        type="text" 
+                                        placeholder="Search Groups..." 
+                                        className="text-sm border border-gray-300 rounded focus:ring-blue-500 focus:border-blue-500 px-2 py-1 placeholder-gray-400"
+                                        value={wageSearch}
+                                        onChange={e => setWageSearch(e.target.value)}
+                                    />
+                                )}
                             </div>
-                            <div className="flex gap-3 text-sm">
-                                <button onClick={() => setSelectedWages(new Set(defs.employeeGroups.map(d => d.id)))} className="text-blue-600 hover:text-blue-800">Select All</button>
-                                <button onClick={() => setSelectedWages(new Set())} className="text-gray-500 hover:text-gray-700">Clear All</button>
+                            {!singleColumnWages && (
+                                <div className="flex gap-3 text-sm">
+                                    <button onClick={() => setSelectedWages(new Set(defs.employeeGroups.map(d => d.id)))} className="text-blue-600 hover:text-blue-800">Select All</button>
+                                    <button onClick={() => setSelectedWages(new Set())} className="text-gray-500 hover:text-gray-700">Clear All</button>
+                                </div>
+                            )}
+                        </div>
+
+                        <div className={`mb-3 p-3 rounded-lg border transition-colors ${singleColumnWages ? 'bg-blue-50 border-blue-200' : 'bg-gray-50 border-gray-200'}`}>
+                            <div className="flex items-center justify-between gap-2 flex-wrap">
+                                <div className="flex items-center gap-2.5">
+                                    <label className="flex items-center gap-2.5 cursor-pointer select-none">
+                                        <input
+                                            type="checkbox"
+                                            className="w-4 h-4 text-blue-600 rounded focus:ring-blue-500 bg-white border-gray-300"
+                                            checked={singleColumnWages}
+                                            onChange={e => setSingleColumnWages(e.target.checked)}
+                                        />
+                                        <span className="text-sm font-semibold text-gray-800">Single column design</span>
+                                    </label>
+                                    <InfoNoteTooltip
+                                        title="Single column design — Employee Groups (and wages)"
+                                        content={
+                                            <>
+                                                <p>Creates <strong>3 compact columns</strong> instead of separate columns for every employee group:</p>
+                                                <ul className="list-disc pl-4 space-y-1 text-[11px]">
+                                                    <li><span className="font-mono text-blue-200">{colPrefix}All Employee groups (split by comma or semicolon)</span> — group names separated by <code>,</code> or <code>;</code>.</li>
+                                                    <li><span className="font-mono text-blue-200">{colPrefix}All Employee Groups rates</span> — matching rates in the same order (or 1 rate for all listed groups, or <code>x</code>/<code>0</code> without rate). Use <code>.</code> for decimals.</li>
+                                                    <li><span className="font-mono text-blue-200">{colPrefix}All Employee Groups rates valid from</span> — effective date (blank defaults to today).</li>
+                                                </ul>
+                                                <p>Wage Type (Hourly/Shift) can be selected during upload. Full instructions and valid group names are included in the Instructions sheet.</p>
+                                            </>
+                                        }
+                                    />
+                                </div>
+                                <span className="text-xs text-gray-500">Creates 3 compact columns instead of per-group columns</span>
+                            </div>
+                            {singleColumnWages && (
+                                <div className="mt-2.5 pt-2.5 border-t border-blue-200 text-xs text-blue-900 space-y-1">
+                                    <p><strong>3 columns created:</strong></p>
+                                    <ul className="list-disc pl-5 space-y-0.5">
+                                        <li><span className="font-mono bg-white px-1.5 py-0.5 rounded border border-blue-200">{colPrefix}All Employee groups (split by comma or semicolon)</span></li>
+                                        <li><span className="font-mono bg-white px-1.5 py-0.5 rounded border border-blue-200">{colPrefix}All Employee Groups rates</span></li>
+                                        <li><span className="font-mono bg-white px-1.5 py-0.5 rounded border border-blue-200">{colPrefix}All Employee Groups rates valid from</span></li>
+                                    </ul>
+                                    <p className="pt-0.5">
+                                        Separate multiple groups and rates with a comma (<code>,</code>) or semicolon (<code>;</code>) in matching order. Full instructions and valid group names will be added to the <strong>Instructions</strong> sheet.
+                                    </p>
+                                </div>
+                            )}
+                        </div>
+
+                        {!singleColumnWages && (
+                            defs.employeeGroups.length === 0 ? <p className="text-gray-400 italic">No Employee groups match search.</p> : (
+                                <div className="grid md:grid-cols-2 lg:grid-cols-3 gap-3">
+                                    {defs.employeeGroups.map(d => {
+                                        if (wageSearch && !d.name.toLowerCase().includes(wageSearch.toLowerCase())) return null;
+                                        return (
+                                            <Checkbox key={d.id} label={d.name} checked={selectedWages.has(d.id)} onChange={c => toggleWageField(d.id, c)} />
+                                        );
+                                    })}
+                                </div>
+                            )
+                        )}
+                    </div>
+                )}
+
+                {showSalary && (
+                    <div>
+                        <div className="flex flex-wrap items-center justify-between gap-2 mb-3 pb-2 border-b border-gray-200">
+                            <div className="flex items-center gap-4">
+                                <h3 className="font-semibold text-lg text-gray-800">
+                                    Salaries{' '}
+                                    <span className="text-sm font-normal text-gray-500">
+                                        {includeFixedSalary && includeSalaryAllocation
+                                            ? '(Set fixed salaries + Salary allocation)'
+                                            : includeFixedSalary
+                                                ? '(Set fixed salaries)'
+                                                : includeSalaryAllocation
+                                                    ? '(Salary allocation)'
+                                                    : '(None selected)'}
+                                    </span>
+                                </h3>
                             </div>
                         </div>
-                        {defs.employeeGroups.length === 0 ? <p className="text-gray-400 italic">No Employee groups match search.</p> : (
-                            <div className="grid md:grid-cols-2 lg:grid-cols-3 gap-3">
-                                {defs.employeeGroups.map(d => {
-                                    if (wageSearch && !d.name.toLowerCase().includes(wageSearch.toLowerCase())) return null;
-                                    return (
-                                        <Checkbox key={d.id} label={d.name} checked={selectedWages.has(d.id)} onChange={c => toggleWageField(d.id, c)} />
-                                    );
-                                })}
+
+                        <div className="space-y-3">
+                            <div className={`p-3 rounded-lg border transition-colors ${includeFixedSalary ? 'bg-blue-50 border-blue-200' : 'bg-gray-50 border-gray-200'}`}>
+                                <div className="flex items-center justify-between gap-2 flex-wrap">
+                                    <div className="flex items-center gap-2.5">
+                                        <label className="flex items-center gap-2.5 cursor-pointer select-none">
+                                            <input
+                                                type="checkbox"
+                                                className="w-4 h-4 text-blue-600 rounded focus:ring-blue-500 bg-white border-gray-300"
+                                                checked={includeFixedSalary}
+                                                onChange={e => setIncludeFixedSalary(e.target.checked)}
+                                            />
+                                            <span className="text-sm font-semibold text-gray-800">Set fixed salaries</span>
+                                        </label>
+                                    </div>
+                                    <span className="text-xs text-gray-500">Adds Fixed Salary columns to the template</span>
+                                </div>
+                                {includeFixedSalary && (
+                                    <div className="mt-2.5 pt-2.5 border-t border-blue-200 text-xs text-blue-900 space-y-1">
+                                        <p><strong>5 Fixed Salary columns added:</strong></p>
+                                        <ul className="list-disc pl-5 space-y-0.5">
+                                            <li><span className="font-mono bg-white px-1.5 py-0.5 rounded border border-blue-200">{colPrefix}Fixed Salary - Period</span></li>
+                                            <li><span className="font-mono bg-white px-1.5 py-0.5 rounded border border-blue-200">{colPrefix}Fixed Salary - Expected working hours</span></li>
+                                            <li><span className="font-mono bg-white px-1.5 py-0.5 rounded border border-blue-200">{colPrefix}Fixed Salary - Amount</span></li>
+                                            <li><span className="font-mono bg-white px-1.5 py-0.5 rounded border border-blue-200">{colPrefix}Fixed Salary - Salary Code</span></li>
+                                            <li><span className="font-mono bg-white px-1.5 py-0.5 rounded border border-blue-200">{colPrefix}Fixed Salary - valid from</span></li>
+                                        </ul>
+                                    </div>
+                                )}
                             </div>
-                        )}
+
+                            <div className={`p-3 rounded-lg border transition-colors ${includeSalaryAllocation ? 'bg-blue-50 border-blue-200' : 'bg-gray-50 border-gray-200'}`}>
+                                <div className="flex items-center justify-between gap-2 flex-wrap">
+                                    <div className="flex items-center gap-2.5">
+                                        <label className="flex items-center gap-2.5 cursor-pointer select-none">
+                                            <input
+                                                type="checkbox"
+                                                className="w-4 h-4 text-blue-600 rounded focus:ring-blue-500 bg-white border-gray-300"
+                                                checked={includeSalaryAllocation}
+                                                onChange={e => setIncludeSalaryAllocation(e.target.checked)}
+                                            />
+                                            <span className="text-sm font-semibold text-gray-800">Salary allocation</span>
+                                        </label>
+                                    </div>
+                                    <span className="text-xs text-gray-500">Optional — adds Salary allocation columns to the template</span>
+                                </div>
+                                {includeSalaryAllocation && (
+                                    <div className="mt-2.5 pt-2.5 border-t border-blue-200 text-xs text-blue-900 space-y-1">
+                                        <p><strong>4 Salary allocation columns added:</strong></p>
+                                        <ul className="list-disc pl-5 space-y-0.5">
+                                            <li><span className="font-mono bg-white px-1.5 py-0.5 rounded border border-blue-200">{colPrefix}{SALARY_ALLOC_TYPE_LABEL}</span></li>
+                                            <li><span className="font-mono bg-white px-1.5 py-0.5 rounded border border-blue-200">{colPrefix}{SALARY_ALLOC_RESET_DAY_LABEL}</span></li>
+                                            <li><span className="font-mono bg-white px-1.5 py-0.5 rounded border border-blue-200">{colPrefix}{SALARY_ALLOC_BUSINESS_DAYS_LABEL}</span></li>
+                                            <li><span className="font-mono bg-white px-1.5 py-0.5 rounded border border-blue-200">{colPrefix}{SALARY_ALLOC_BUSINESS_DAYS_DEPT_LABEL}</span></li>
+                                        </ul>
+                                        <p className="pt-0.5">
+                                            Salary allocation updates run automatically as the final step after all fixed salaries are updated.
+                                        </p>
+                                    </div>
+                                )}
+                            </div>
+                        </div>
                     </div>
                 )}
             </div>

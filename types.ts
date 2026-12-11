@@ -70,6 +70,33 @@ export interface UpdateSalaryPayload {
     salaryCode?: string;
 }
 
+export type SalaryAllocationCostType = 'NoAllocation' | 'ScheduledHours' | 'MonthlySalary' | 'BusinessDays';
+
+export interface BusinessDaysWeekDaysWeight {
+    None: 0;
+    Monday: 0 | 1;
+    Tuesday: 0 | 1;
+    Wednesday: 0 | 1;
+    Thursday: 0 | 1;
+    Friday: 0 | 1;
+    Saturday: 0 | 1;
+    Sunday: 0 | 1;
+}
+
+export interface WeeklyDepartmentDistributionModel {
+    departmentId: number;
+    departmentWeight: number;
+    weekDaysWeight: BusinessDaysWeekDaysWeight;
+}
+
+export interface UpdateSalaryAllocationPayload {
+    costAllocation: SalaryAllocationCostType;
+    dayOfMonth?: number;
+    businessDays?: string[];
+    businessDaysDepartment?: string;
+    businessDaysDepartmentId?: number;
+}
+
 // Result status for specific update actions
 export interface UpdateActionResult {
     success: boolean;
@@ -90,6 +117,7 @@ export interface EmployeeUpdateReview {
         supervisor?: number | null; // RecordID or null
         pendingSupervisorName?: string; // Name to resolve after main updates
         fixedSalary?: { isDelete: boolean; data?: UpdateSalaryPayload };
+        salaryAllocation?: UpdateSalaryAllocationPayload;
         groupRates?: UpdateWageRatePayload[];
         username?: string;
     };
@@ -103,6 +131,7 @@ export interface EmployeeUpdateReview {
         supervisor?: UpdateActionResult;
         contract?: UpdateActionResult;
         salary?: UpdateActionResult;
+        salaryAllocation?: UpdateActionResult;
         rates?: UpdateActionResult;
     };
 

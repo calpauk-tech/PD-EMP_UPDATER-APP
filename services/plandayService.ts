@@ -1,4 +1,4 @@
-import { PlandayApiCredentials, Employee, DefinitionCollection, FieldDefinition, UpdateEmployeePayload, UpdateSalaryPayload, UpdateWageRatePayload } from '../types';
+import { PlandayApiCredentials, Employee, DefinitionCollection, FieldDefinition, UpdateEmployeePayload, UpdateSalaryPayload, UpdateWageRatePayload, SalaryAllocationCostType } from '../types';
 
 const AUTH_URL = 'https://id.planday.com/connect/token';
 const REVOCATION_URL = 'https://id.planday.com/connect/revocation';
@@ -304,12 +304,59 @@ export async function fetchEmployeeContractRule(id: number): Promise<any> {
     return json.data;
 }
 
-export async function fetchEmployeeSalary(id: number): Promise<any> {
-    const response = await fetchWithAuth(`${API_BASE_URL}/pay/v1.0/salaries/employees/${id}`);
+export async function fetchEmployeeSalary(id: number, date?: string): Promise<any> {
+    const query = date ? `?date=${encodeURIComponent(date)}` : '';
+    const response = await fetchWithAuth(`${API_BASE_URL}/pay/v1.0/salaries/employees/${id}${query}`);
     if (response.status === 404 || response.status === 204) return null;
     if (!response.ok) return null;
-    const json = await response.json();
-    return json.data;
+    const text = await response.text();
+    if (!text || !text.trim()) return null;
+    try {
+        const json = JSON.parse(text);
+        return json.data !== undefined ? json.data : json;
+    } catch {
+        return null;
+    }
+}
+
+export async function fetchEmployeeSalaryForDate(id: number, date: string): Promise<{ validFrom: string | null; error?: string }> {
+    const response = await fetchWithAuth(`${API_BASE_URL}/pay/v1.0/salaries/employees/${id}?date=${encodeURIComponent(date)}`);
+    if (response.status === 404 || response.status === 204) {
+        return { validFrom: null, error: 'No active salary found for employee (unable to fetch validFrom date).' };
+    }
+    if (!response.ok) {
+        const errText = await response.text();
+        return { validFrom: null, error: `Failed to fetch salary validFrom (${response.status}): ${parseError(errText)}` };
+    }
+    const text = await response.text();
+    if (!text || !text.trim()) {
+        return { validFrom: null, error: 'No active salary found for employee (empty response).' };
+    }
+    try {
+        const json = JSON.parse(text);
+        const data = json.data !== undefined ? json.data : json;
+        const rawValidFrom = data?.validFrom;
+        if (!rawValidFrom || typeof rawValidFrom !== 'string') {
+            return { validFrom: null, error: 'Salary response did not contain a validFrom date.' };
+        }
+        return { validFrom: rawValidFrom.split('T')[0] };
+    } catch {
+        return { validFrom: null, error: 'Failed to parse salary validFrom response.' };
+    }
+}
+
+export async function fetchEmployeeSalaryAllocation(employeeId: number): Promise<any> {
+    const response = await fetchWithAuth(`${API_BASE_URL}/pay/v1.0/salaries/scheduling/timeandcost/allocations/${employeeId}`);
+    if (response.status === 404 || response.status === 204) return null;
+    if (!response.ok) return null;
+    const text = await response.text();
+    if (!text || !text.trim()) return null;
+    try {
+        const json = JSON.parse(text);
+        return json.data !== undefined ? json.data : json;
+    } catch {
+        return null;
+    }
 }
 
 export async function fetchEmployeePayRates(id: number): Promise<any[]> {
@@ -516,11 +563,13 @@ function parseError(text: string): string {
 }
 
 export async function updateEmployee(id: number, payload: UpdateEmployeePayload, useValidation: boolean = true): Promise<void> {
+    const sanitizedPayload = { ...payload };
+    delete sanitizedPayload.email;
     const query = useValidation === false ? '?useValidation=false' : '';
     const response = await fetchWithAuth(`${API_BASE_URL}/hr/v1.0/employees/${id}${query}`, {
         method: 'PUT',
         headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify(payload)
+        body: JSON.stringify(sanitizedPayload)
     });
     if (!response.ok) {
         const errText = await response.text();
@@ -571,6 +620,77 @@ export async function updateFixedSalary(employeeId: number, payload: UpdateSalar
         headers: { 'Content-Type': 'application/json' },
         body
     });
+    if (!response.ok) {
+        const errText = await response.text();
+        throw new Error(`${response.status}: ${parseError(errText)}`);
+    }
+}
+
+export async function updateSalaryAllocation(
+    employeeId: number,
+    costAllocation: SalaryAllocationCostType,
+    fromDate: string,
+    dayOfMonth?: number,
+    businessDaysConfig?: {
+        departmentId?: number;
+        businessDays?: string[];
+    }
+): Promise<void> {
+    const endpointMap: Record<SalaryAllocationCostType, string> = {
+        NoAllocation: 'noallocation',
+        ScheduledHours: 'scheduledhours',
+        MonthlySalary: 'monthlysalary',
+        BusinessDays: 'businessdays',
+    };
+    const endpointSuffix = endpointMap[costAllocation];
+    const url = `${API_BASE_URL}/pay/v1.0/salaries/scheduling/timeandcost/allocations/${employeeId}/${endpointSuffix}`;
+
+    const body: any = {};
+
+    if (costAllocation === 'MonthlySalary' || costAllocation === 'BusinessDays') {
+        const validDay = typeof dayOfMonth === 'number' && Number.isInteger(dayOfMonth) && dayOfMonth >= 1 && dayOfMonth <= 31
+            ? dayOfMonth
+            : 1;
+        body.repeatingSettingModel = {
+            dayOfMonth: validDay,
+        };
+    }
+
+    body.repetition = 'PeriodSalary';
+    body.from = fromDate;
+
+    if (costAllocation === 'BusinessDays') {
+        const deptId = businessDaysConfig?.departmentId;
+        if (typeof deptId !== 'number' || !Number.isFinite(deptId)) {
+            throw new Error('Business days allocation requires a valid department.');
+        }
+        const selectedDays = new Set(
+            (businessDaysConfig?.businessDays || []).map(d => d.trim().toLowerCase())
+        );
+        body.weeklyDepartmentDistributionModel = [
+            {
+                departmentId: deptId,
+                departmentWeight: 1,
+                weekDaysWeight: {
+                    None: 0,
+                    Monday: selectedDays.has('monday') ? 1 : 0,
+                    Tuesday: selectedDays.has('tuesday') ? 1 : 0,
+                    Wednesday: selectedDays.has('wednesday') ? 1 : 0,
+                    Thursday: selectedDays.has('thursday') ? 1 : 0,
+                    Friday: selectedDays.has('friday') ? 1 : 0,
+                    Saturday: selectedDays.has('saturday') ? 1 : 0,
+                    Sunday: selectedDays.has('sunday') ? 1 : 0,
+                },
+            },
+        ];
+    }
+
+    const response = await fetchWithAuth(url, {
+        method: 'PUT',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify(body),
+    });
+
     if (!response.ok) {
         const errText = await response.text();
         throw new Error(`${response.status}: ${parseError(errText)}`);
